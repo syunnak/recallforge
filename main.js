@@ -11,8 +11,10 @@ const CLOUD_SPACE_TABLE = "recallforge_space";
 const CLOUD_LOCAL_SYNC_DELAY_MS = 700;
 const CLOUD_AUTO_PULL_INTERVAL_MS = 30000;
 const CLOUD_RESUME_SYNC_THROTTLE_MS = 8000;
-const CARD_IMAGE_MAX_EDGE = 1400;
-const CARD_IMAGE_QUALITY = 0.86;
+const CARD_IMAGE_MAX_EDGE = 1000;
+const CARD_IMAGE_QUALITY = 0.72;
+const ASSET_DB_NAME = "recallforge-assets-v1";
+const ASSET_DB_STORE = "images";
 const CARD_IMAGE_ADD_BUTTON_TEXT = "解説に画像を追加";
 const CARD_IMAGE_PASTE_BUTTON_TEXT = "コピー画像を貼り付け";
 const DEFAULT_DECK_NAME = "医療";
@@ -55,6 +57,8 @@ let cloudLastResumeSyncAt = 0;
 let suppressCloudAutoSync = false;
 let cloudStatusOverride = null;
 let cloudAutoLoginAttempted = false;
+let assetDbPromise = null;
+let assetStorageReady = false;
 
 const els = {};
 
@@ -65,7 +69,7 @@ document.addEventListener("DOMContentLoaded", () => {
   restoreStudySession();
   renderAll();
   initCloudSync();
-  runDailyAutoBackup();
+  initImageAssetStorage().finally(runDailyAutoBackup);
   registerServiceWorker();
 });
 
@@ -341,8 +345,35 @@ function normalizeLoadedState(input) {
 }
 
 function saveState() {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  compactStoredCardImages();
+  const payload = JSON.stringify(createLocalPersistableState(state));
+  try {
+    localStorage.setItem(STORAGE_KEY, payload);
+  } catch (error) {
+    pruneUnusedAssets();
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(createLocalPersistableState(state)));
+    showMessage(
+      "保存容量を整理しました",
+      "画像データを別保存に移し、使っていない画像を整理しました。今回のカードは保存されています。"
+    );
+  }
   queueCloudAutoSync(CLOUD_LOCAL_SYNC_DELAY_MS);
+}
+
+function createLocalPersistableState(input) {
+  return {
+    cards: Array.isArray(input.cards) ? input.cards : [],
+    reviews: Array.isArray(input.reviews) ? input.reviews : [],
+    editHistory: Array.isArray(input.editHistory) ? input.editHistory : [],
+    deletedGenerated: Array.isArray(input.deletedGenerated) ? input.deletedGenerated : [],
+    assets: stripAssetDataUrls(input.assets),
+    settings: {
+      ...createDefaultState().settings,
+      ...(input.settings || {}),
+      decks: normalizeDeckList(input.settings?.decks || []),
+      blockedTerms: normalizeTags(input.settings?.blockedTerms || [])
+    }
+  };
 }
 
 function ensureInitialCards() {
@@ -758,35 +789,61 @@ function saveCardFromForm(event) {
   const autoMergedTags = mergeAutoTags(input.tags, input.front, input.back);
 
   const existing = getCard(els.cardId.value);
-  if (existing) {
-    const before = { front: existing.front, back: existing.back };
-    Object.assign(existing, {
-      deck: ensureDeckExists(input.deck),
-      front: normalizeText(input.front),
-      back: normalizeText(input.back),
-      tags: autoMergedTags,
-      updatedAt: new Date().toISOString()
-    });
-    if (normalizeText(els.editNote.value)) {
-      state.editHistory.push({
-        id: crypto.randomUUID(),
-        cardId: existing.id,
-        before,
-        after: { front: existing.front, back: existing.back },
-        note: normalizeText(els.editNote.value),
-        at: new Date().toISOString()
-      });
-    }
-  } else {
-    state.cards.push(makeCard({ ...input, tags: autoMergedTags }));
-  }
-
   const wasEditing = Boolean(existing);
-  clearCardForm();
-  persistAndRender();
-  // 既存カードの編集後は一覧へ戻る。新規作成時は続けて追加できるよう作成画面に留まる。
-  if (wasEditing) setRoute("cards");
-  showMessage("保存しました", "カードを保存しました。");
+  let savedCard = null;
+  let beforeExisting = null;
+  let editHistoryId = "";
+  try {
+    if (existing) {
+      beforeExisting = { ...existing, tags: Array.isArray(existing.tags) ? [...existing.tags] : [] };
+      const before = { front: existing.front, back: existing.back };
+      Object.assign(existing, {
+        deck: ensureDeckExists(input.deck),
+        front: normalizeText(input.front),
+        back: normalizeText(input.back),
+        tags: autoMergedTags,
+        updatedAt: new Date().toISOString()
+      });
+      if (normalizeText(els.editNote.value)) {
+        editHistoryId = crypto.randomUUID();
+        state.editHistory.push({
+          id: editHistoryId,
+          cardId: existing.id,
+          before,
+          after: { front: existing.front, back: existing.back },
+          note: normalizeText(els.editNote.value),
+          at: new Date().toISOString()
+        });
+      }
+    } else {
+      savedCard = makeCard({ ...input, tags: autoMergedTags });
+      state.cards.push(savedCard);
+    }
+
+    saveState();
+    clearCardForm();
+    renderAll();
+    // 既存カードの編集後は一覧へ戻る。新規作成時は続けて追加できるよう作成画面に留まる。
+    if (wasEditing) setRoute("cards");
+    showMessage("保存しました", "カードを保存しました。");
+  } catch (error) {
+    if (savedCard) {
+      state.cards = state.cards.filter((card) => card.id !== savedCard.id);
+    }
+    if (existing && beforeExisting) {
+      Object.assign(existing, beforeExisting);
+    }
+    if (editHistoryId) {
+      state.editHistory = state.editHistory.filter((entry) => entry.id !== editHistoryId);
+    }
+    renderAll();
+    showMessage(
+      "保存できませんでした",
+      error?.message?.toLowerCase().includes("quota") || error?.name === "QuotaExceededError"
+        ? "端末の保存容量がいっぱいです。画像を軽くする処理を入れた新しい版に更新してから、もう一度保存してください。"
+        : error.message || "もう一度保存してください。"
+    );
+  }
 }
 
 function fillCardForm(card) {
@@ -922,11 +979,15 @@ function createCardImageReference(dataUrl) {
   if (!isSupportedImageDataUrl(dataUrl)) return dataUrl;
   if (!state.assets) state.assets = {};
   const id = crypto.randomUUID();
-  state.assets[id] = {
+  const asset = {
     id,
     dataUrl,
-    createdAt: new Date().toISOString()
+    createdAt: new Date().toISOString(),
+    mimeType: getDataUrlMimeType(dataUrl),
+    byteSize: getDataUrlApproxByteSize(dataUrl)
   };
+  state.assets[id] = asset;
+  queueAssetSave(asset);
   return `recallforge-image:${id}`;
 }
 
@@ -988,6 +1049,22 @@ function compactImageDataUrls(value) {
     (_match, prefix, dataUrl) => `${prefix}![解説画像](${createCardImageReference(dataUrl)})`
   );
   return text;
+}
+
+function compactStoredCardImages() {
+  if (!Array.isArray(state.cards)) return false;
+  let changed = false;
+  state.cards.forEach((card) => {
+    if (!card || typeof card !== "object") return;
+    ["front", "back"].forEach((field) => {
+      const current = String(card[field] || "");
+      const compacted = compactImageDataUrls(current);
+      if (compacted === current) return;
+      card[field] = compacted;
+      changed = true;
+    });
+  });
+  return changed;
 }
 
 function setBackImageBusy(isBusy) {
@@ -1856,15 +1933,166 @@ function normalizeAssets(value) {
   const assets = {};
   if (!value || typeof value !== "object") return assets;
   Object.entries(value).forEach(([id, asset]) => {
+    const assetId = normalizeText(typeof asset === "object" ? asset?.id : id) || normalizeText(id);
+    if (!assetId) return;
     const dataUrl = typeof asset === "string" ? asset : asset?.dataUrl;
-    if (!isSupportedImageDataUrl(dataUrl)) return;
-    assets[id] = {
-      id,
-      dataUrl,
-      createdAt: normalizeText(asset?.createdAt) || new Date().toISOString()
+    if (dataUrl && !isSupportedImageDataUrl(dataUrl)) return;
+    assets[assetId] = {
+      id: assetId,
+      ...(isSupportedImageDataUrl(dataUrl) ? { dataUrl } : {}),
+      createdAt: normalizeText(asset?.createdAt) || new Date().toISOString(),
+      mimeType: normalizeText(asset?.mimeType),
+      byteSize: Number.isFinite(asset?.byteSize) ? asset.byteSize : undefined
     };
   });
   return assets;
+}
+
+function stripAssetDataUrls(value) {
+  const assets = {};
+  Object.entries(normalizeAssets(value)).forEach(([id, asset]) => {
+    assets[id] = {
+      id: asset.id || id,
+      createdAt: asset.createdAt,
+      mimeType: asset.mimeType || getDataUrlMimeType(asset.dataUrl),
+      byteSize: asset.byteSize || getDataUrlApproxByteSize(asset.dataUrl)
+    };
+  });
+  return assets;
+}
+
+function pruneUnusedAssets() {
+  if (!state.assets) return;
+  const usedIds = new Set();
+  state.cards.forEach((card) => {
+    String(card?.front || "")
+      .concat("\n", String(card?.back || ""))
+      .replace(/recallforge-image:([A-Za-z0-9_-]+)/g, (_match, id) => {
+        usedIds.add(id);
+        return "";
+      });
+  });
+  Object.keys(state.assets).forEach((id) => {
+    if (!usedIds.has(id)) delete state.assets[id];
+  });
+}
+
+function getDataUrlMimeType(dataUrl) {
+  const match = String(dataUrl || "").match(/^data:([^;]+);base64,/);
+  return match?.[1] || "";
+}
+
+function getDataUrlApproxByteSize(dataUrl) {
+  const base64 = String(dataUrl || "").split(",")[1] || "";
+  if (!base64) return undefined;
+  return Math.max(0, Math.floor((base64.length * 3) / 4));
+}
+
+function openAssetDb() {
+  if (!window.indexedDB) return Promise.reject(new Error("このブラウザでは画像用保存箱を使えません。"));
+  if (assetDbPromise) return assetDbPromise;
+  assetDbPromise = new Promise((resolve, reject) => {
+    const request = indexedDB.open(ASSET_DB_NAME, 1);
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      if (!db.objectStoreNames.contains(ASSET_DB_STORE)) {
+        db.createObjectStore(ASSET_DB_STORE, { keyPath: "id" });
+      }
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error || new Error("画像用保存箱を開けませんでした。"));
+  });
+  return assetDbPromise;
+}
+
+async function saveAssetToIndexedDb(asset) {
+  if (!asset?.id || !isSupportedImageDataUrl(asset.dataUrl)) return;
+  const db = await openAssetDb();
+  await runAssetDbTransaction(db, "readwrite", (store) =>
+    store.put({
+      id: asset.id,
+      dataUrl: asset.dataUrl,
+      createdAt: asset.createdAt || new Date().toISOString(),
+      mimeType: asset.mimeType || getDataUrlMimeType(asset.dataUrl),
+      byteSize: asset.byteSize || getDataUrlApproxByteSize(asset.dataUrl)
+    })
+  );
+}
+
+function queueAssetSave(asset) {
+  saveAssetToIndexedDb(asset).catch((error) => {
+    console.warn("RecallForge image save failed", error);
+  });
+}
+
+async function hydrateAssetsFromIndexedDb() {
+  const entries = Object.entries(normalizeAssets(state.assets));
+  if (entries.length === 0 || !window.indexedDB) return;
+  const db = await openAssetDb();
+  let changed = false;
+  for (const [id, asset] of entries) {
+    if (isSupportedImageDataUrl(asset.dataUrl)) continue;
+    const stored = await runAssetDbTransaction(db, "readonly", (store) => store.get(asset.id || id));
+    if (isSupportedImageDataUrl(stored?.dataUrl)) {
+      state.assets[id] = {
+        ...asset,
+        dataUrl: stored.dataUrl,
+        mimeType: stored.mimeType || asset.mimeType,
+        byteSize: stored.byteSize || asset.byteSize
+      };
+      changed = true;
+    }
+  }
+  if (changed) renderAll();
+}
+
+async function saveAssetsToIndexedDb(assets) {
+  const entries = Object.values(normalizeAssets(assets));
+  if (entries.length === 0 || !window.indexedDB) return;
+  for (const asset of entries) {
+    if (isSupportedImageDataUrl(asset.dataUrl)) await saveAssetToIndexedDb(asset);
+  }
+}
+
+function runAssetDbTransaction(db, mode, action) {
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction(ASSET_DB_STORE, mode);
+    const store = transaction.objectStore(ASSET_DB_STORE);
+    let result;
+    const request = action(store);
+    request.onsuccess = () => {
+      result = request.result;
+    };
+    request.onerror = () => reject(request.error || transaction.error);
+    transaction.oncomplete = () => resolve(result);
+    transaction.onerror = () => reject(transaction.error || request.error);
+    transaction.onabort = () => reject(transaction.error || request.error);
+  });
+}
+
+async function initImageAssetStorage() {
+  try {
+    compactStoredCardImages();
+    pruneUnusedAssets();
+    try {
+      await saveAssetsToIndexedDb(state.assets);
+    } catch (error) {
+      saveState();
+      await saveAssetsToIndexedDb(state.assets);
+    }
+    await hydrateAssetsFromIndexedDb();
+    assetStorageReady = true;
+    saveState();
+  } catch (error) {
+    assetStorageReady = false;
+    console.warn("RecallForge image storage unavailable", error);
+    saveState();
+  }
+}
+
+async function ensureImageAssetStorageReady() {
+  if (assetStorageReady) return;
+  await hydrateAssetsFromIndexedDb().catch(() => {});
 }
 
 function createDeckFromForm(event) {
@@ -2415,6 +2643,7 @@ async function runCloudSync({ mode, silent = false }) {
     clearCloudError();
     const client = requireCloudClient();
     const owner = await resolveCloudOwner(client);
+    await ensureImageAssetStorageReady();
     cloudBusy = true;
     renderCloudStatus();
 
@@ -2573,6 +2802,7 @@ function getCloudDeviceId() {
 }
 
 function serializeAppState(input) {
+  if (input === state) compactStoredCardImages();
   return {
     schemaVersion: 1,
     exportedAt: new Date().toISOString(),
@@ -2580,7 +2810,7 @@ function serializeAppState(input) {
     reviews: Array.isArray(input.reviews) ? input.reviews : [],
     editHistory: Array.isArray(input.editHistory) ? input.editHistory : [],
     deletedGenerated: Array.isArray(input.deletedGenerated) ? input.deletedGenerated : [],
-    assets: normalizeAssets(input.assets),
+    assets: getCloudSerializableAssets(input.assets),
     settings: {
       ...createDefaultState().settings,
       ...(input.settings || {}),
@@ -2602,6 +2832,8 @@ function applySyncedState(nextState) {
       ...(nextState.settings || {})
     }
   });
+  compactStoredCardImages();
+  saveAssetsToIndexedDb(state.assets).catch(() => {});
   // 学習中のカードが同期後も残っていれば、表示中の答えを維持する。
   // これがないとバックグラウンド同期のたびに答えが閉じてしまう。
   const survivingCard = previousStudyCardId
@@ -2616,6 +2848,21 @@ function applySyncedState(nextState) {
   }
   saveState();
   suppressCloudAutoSync = false;
+}
+
+function getCloudSerializableAssets(value) {
+  const assets = {};
+  Object.entries(normalizeAssets(value)).forEach(([id, asset]) => {
+    if (!isSupportedImageDataUrl(asset.dataUrl)) return;
+    assets[id] = {
+      id: asset.id || id,
+      dataUrl: asset.dataUrl,
+      createdAt: asset.createdAt || new Date().toISOString(),
+      mimeType: asset.mimeType || getDataUrlMimeType(asset.dataUrl),
+      byteSize: asset.byteSize || getDataUrlApproxByteSize(asset.dataUrl)
+    };
+  });
+  return assets;
 }
 
 function mergeAppStates(localState, remoteState) {
