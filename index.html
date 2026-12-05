@@ -13,7 +13,7 @@
     <link rel="manifest" href="manifest.webmanifest" />
     <link rel="icon" href="icon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="icon.svg" />
-    <link rel="stylesheet" href="styles.css?v=38" />
+    <link rel="stylesheet" href="styles.css?v=39" />
   </head>
   <body>
     <div class="app-shell">
@@ -209,52 +209,31 @@
               <h3>クラウド同期</h3>
               <div class="sync-status" id="syncStatus">未設定</div>
 
-              <form id="cloudConfigForm" class="sync-form">
-                <div class="form-grid">
-                  <label>
-                    Supabase URL
-                    <input id="supabaseUrl" type="url" placeholder="https://xxxx.supabase.co" autocomplete="off" />
-                  </label>
-                  <label>
-                    公開キー
-                    <input id="supabaseAnonKey" type="password" placeholder="anon public key" autocomplete="off" />
-                  </label>
-                </div>
-                <div class="form-actions">
-                  <button class="secondary-button" type="submit">同期先を保存</button>
-                  <button class="ghost-button" type="button" id="cloudResetConfigButton">標準設定に戻す</button>
-                </div>
-              </form>
-
-              <form id="cloudAuthForm" class="sync-form">
-                <div class="form-grid">
-                  <label>
-                    メール
-                    <input id="cloudEmail" type="email" autocomplete="email" />
-                  </label>
-                  <label>
-                    パスワード
-                    <input id="cloudPassword" type="password" autocomplete="current-password" />
-                  </label>
-                </div>
-                <label class="checkbox-row">
-                  <input id="rememberCloudLogin" type="checkbox" checked />
-                  <span>ログイン成功後、この端末では次回から自動ログイン</span>
+              <form id="syncKeyForm" class="sync-form">
+                <label>
+                  同期キー
+                  <input
+                    id="syncKeyInput"
+                    type="password"
+                    autocomplete="off"
+                    autocapitalize="off"
+                    autocorrect="off"
+                    spellcheck="false"
+                    placeholder="Supabaseで発行した40文字のキー"
+                  />
                 </label>
-                <p class="sync-memory" id="cloudMemoryStatus">自動ログイン: 未保存</p>
                 <div class="form-actions">
-                  <button class="primary-button" type="button" id="cloudSignInButton">ログイン</button>
-                  <button class="secondary-button" type="button" id="cloudSignUpButton">アカウント作成</button>
-                  <button class="ghost-button" type="button" id="cloudSignOutButton">ログアウト</button>
+                  <button class="primary-button" type="submit" id="syncKeySaveButton">この端末を接続</button>
+                  <button class="ghost-button" type="button" id="syncKeyRevealButton" hidden>キーを表示</button>
+                  <button class="ghost-button" type="button" id="syncKeyCopyButton" hidden>キーをコピー</button>
+                  <button class="ghost-button" type="button" id="syncKeyForgetButton" hidden>この端末の接続を解除</button>
                 </div>
               </form>
 
               <div class="sync-actions">
                 <button class="primary-button" type="button" id="cloudSyncButton">今すぐ同期</button>
-                <button class="secondary-button" type="button" id="cloudUploadButton">この端末の変更を送信</button>
-                <button class="secondary-button" type="button" id="cloudDownloadButton">クラウドから取り込み</button>
               </div>
-              <p class="sync-note">ログインやパスワードは不要です。Mac・iPhone・iPadなど、このアプリを開いたすべての端末で、カードの作成・復習・編集・削除が自動でそろいます。同期はつねに両方のカードを足し合わせる方式（マージ）なので、空の端末で開いても、他の端末のカードが消えることはありません。カードを消したいときだけ、そのカードを削除すると全端末に反映されます。「今すぐ同期」は、すぐに反映したいときに押すだけの手動ボタンです。</p>
+              <p class="sync-note">同期キーを入れた端末どうしで、カードの作成・復習・編集・削除・画像・デッキ・間隔プリセットが自動でそろいます。キーは端末の中にだけ保存され、キーを知らない人はクラウドのデータを読むことも書くこともできません。同期はつねに両方のカードを足し合わせる方式（マージ）なので、空の端末で開いても、他の端末のカードが消えることはありません。キーは1回入れれば、次からは入力不要です。</p>
             </section>
 
             <section class="settings-section">
@@ -297,8 +276,8 @@
       </form>
     </dialog>
 
-    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.108.2/dist/umd/supabase.min.js"></script>
+    <script src="vendor/supabase.min.js"></script>
     <script src="cloud-config.js"></script>
-    <script src="main.js?v=38"></script>
+    <script src="main.js?v=39"></script>
   </body>
 </html>

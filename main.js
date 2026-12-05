@@ -2,15 +2,26 @@ const STORAGE_KEY = "recallforge-state-v1";
 const STUDY_SESSION_KEY = "recallforge-study-session-v1";
 const BACKUP_LAST_AUTO_KEY = "recallforge-backup-last-auto-v1";
 const BACKUP_INTERVAL_MS = 24 * 60 * 60 * 1000;
-const CLOUD_CONFIG_KEY = "recallforge-cloud-config-v1";
+// ---- クラウド同期（v39〜：同期キー方式） ----
 const CLOUD_LAST_SYNC_KEY = "recallforge-cloud-last-sync-v1";
 const CLOUD_DEVICE_KEY = "recallforge-cloud-device-v1";
-const CLOUD_REMEMBERED_LOGIN_KEY = "recallforge-cloud-remembered-login-v1";
-const CLOUD_TABLE = "recallforge_sync";
-const CLOUD_SPACE_TABLE = "recallforge_space";
-const CLOUD_LOCAL_SYNC_DELAY_MS = 700;
+// 同期キー（合言葉）。この端末の中にだけ保存する。リポジトリには置かない。
+const CLOUD_SYNC_KEY_STORAGE = "recallforge-sync-key-v1";
+// 最後に確認したクラウドの版番号と、そのときのデータの指紋。変化がないときは本体を送受信しない。
+const CLOUD_REVISION_KEY = "recallforge-cloud-revision-v1";
+const CLOUD_FINGERPRINT_KEY = "recallforge-cloud-fingerprint-v1";
+// 旧方式で使っていた保存項目（起動時に消去する。パスワードの平文保存を含むため）。
+const LEGACY_CLOUD_CONFIG_KEY = "recallforge-cloud-config-v1";
+const LEGACY_CLOUD_REMEMBERED_LOGIN_KEY = "recallforge-cloud-remembered-login-v1";
+const LEGACY_CLOUD_AUTH_STORAGE_PREFIX = "recallforge-supabase-auth";
+const SYNC_KEY_MIN_LENGTH = 32;
+const CLOUD_LOCAL_SYNC_DELAY_MS = 3000;
 const CLOUD_AUTO_PULL_INTERVAL_MS = 30000;
 const CLOUD_RESUME_SYNC_THROTTLE_MS = 8000;
+const CLOUD_MAX_CONFLICT_RETRIES = 3;
+const CLOUD_ASSET_UPLOAD_BATCH_CHARS = 1500000;
+const CLOUD_ASSET_UPLOAD_BATCH_COUNT = 20;
+const CLOUD_ASSET_FETCH_BATCH = 8;
 const CARD_IMAGE_MAX_EDGE = 1000;
 const CARD_IMAGE_QUALITY = 0.72;
 const ASSET_DB_NAME = "recallforge-assets-v1";
@@ -41,22 +52,27 @@ const PRESETS_VERSION = 2;
 
 const DEFAULT_DECKS = [DEFAULT_DECK_NAME, "IT関連", "AI関連"];
 
+// 端末間で「新しく変えた方を採用する」設定項目（settings.fieldUpdatedAt に変更日時を記録）。
+const SYNCED_SETTING_FIELDS = ["presets", "shuffle"];
+// v38以前に既定から変えてあった設定に付ける日時。既定のままの端末には勝ち、v39以降の変更には負ける。
+const LEGACY_SETTING_STAMP = "2000-01-01T00:00:00.000Z";
+
 let state = loadState();
 let currentRoute = "study";
 let currentStudyCardId = null;
 let answerVisible = false;
 let cloudClient = null;
-let cloudSession = null;
 let cloudBusy = false;
 let cloudAutoSyncTimer = null;
 let cloudPeriodicSyncTimer = null;
 let cloudSyncInFlight = null;
-let cloudAuthSubscription = null;
+let cloudSyncRequestedAgain = false;
 let cloudLifecycleListenersBound = false;
 let cloudLastResumeSyncAt = 0;
 let suppressCloudAutoSync = false;
 let cloudStatusOverride = null;
-let cloudAutoLoginAttempted = false;
+let cloudKnownAssetIds = null;
+let cloudAssetCheckDone = false;
 let assetDbPromise = null;
 let assetStorageReady = false;
 
@@ -119,21 +135,13 @@ function bindElements() {
     newDeckName: document.getElementById("newDeckName"),
     deckList: document.getElementById("deckList"),
     resetDataButton: document.getElementById("resetDataButton"),
-    cloudConfigForm: document.getElementById("cloudConfigForm"),
-    supabaseUrl: document.getElementById("supabaseUrl"),
-    supabaseAnonKey: document.getElementById("supabaseAnonKey"),
-    cloudResetConfigButton: document.getElementById("cloudResetConfigButton"),
-    cloudAuthForm: document.getElementById("cloudAuthForm"),
-    cloudEmail: document.getElementById("cloudEmail"),
-    cloudPassword: document.getElementById("cloudPassword"),
-    rememberCloudLogin: document.getElementById("rememberCloudLogin"),
-    cloudMemoryStatus: document.getElementById("cloudMemoryStatus"),
-    cloudSignInButton: document.getElementById("cloudSignInButton"),
-    cloudSignUpButton: document.getElementById("cloudSignUpButton"),
-    cloudSignOutButton: document.getElementById("cloudSignOutButton"),
+    syncKeyForm: document.getElementById("syncKeyForm"),
+    syncKeyInput: document.getElementById("syncKeyInput"),
+    syncKeySaveButton: document.getElementById("syncKeySaveButton"),
+    syncKeyRevealButton: document.getElementById("syncKeyRevealButton"),
+    syncKeyCopyButton: document.getElementById("syncKeyCopyButton"),
+    syncKeyForgetButton: document.getElementById("syncKeyForgetButton"),
     cloudSyncButton: document.getElementById("cloudSyncButton"),
-    cloudUploadButton: document.getElementById("cloudUploadButton"),
-    cloudDownloadButton: document.getElementById("cloudDownloadButton"),
     syncStatus: document.getElementById("syncStatus"),
     updateBanner: document.getElementById("updateBanner"),
     reloadUpdateButton: document.getElementById("reloadUpdateButton"),
@@ -169,6 +177,7 @@ function bindEvents() {
 
   els.shuffleToggle?.addEventListener("change", () => {
     state.settings.shuffle = els.shuffleToggle.checked;
+    touchSettingsField("shuffle");
     saveState();
     // 切り替えた効果がすぐ分かるよう、今のカードを解除して次を選び直す。
     currentStudyCardId = null;
@@ -238,27 +247,24 @@ function bindEvents() {
   els.deckForm.addEventListener("submit", createDeckFromForm);
   els.addPreset.addEventListener("click", () => {
     state.settings.presets.push({ label: "90分", minutes: 90 });
+    touchSettingsField("presets");
     persistAndRender();
   });
   els.resetDataButton.addEventListener("click", () => {
     if (!window.confirm("保存済みデータをすべて消去しますか？")) return;
     localStorage.removeItem(STORAGE_KEY);
+    // 同期の目印も消す。同期キーがあれば、次の同期でクラウドのカードを取り込み直す。
+    resetCloudSyncMarkers();
     state = createDefaultState();
     currentStudyCardId = null;
     ensureInitialCards();
     renderAll();
   });
-  els.cloudConfigForm.addEventListener("submit", saveCloudConfig);
-  els.cloudResetConfigButton.addEventListener("click", resetCloudConfig);
-  els.rememberCloudLogin.addEventListener("change", () => {
-    if (!els.rememberCloudLogin.checked) forgetRememberedCloudCredentials();
-  });
-  els.cloudSignInButton.addEventListener("click", signInToCloud);
-  els.cloudSignUpButton.addEventListener("click", signUpToCloud);
-  els.cloudSignOutButton.addEventListener("click", signOutFromCloud);
-  els.cloudSyncButton.addEventListener("click", () => syncCloud({ mode: "merge" }));
-  els.cloudUploadButton.addEventListener("click", () => syncCloud({ mode: "upload" }));
-  els.cloudDownloadButton.addEventListener("click", () => syncCloud({ mode: "download" }));
+  els.syncKeyForm.addEventListener("submit", connectSyncKey);
+  els.syncKeyRevealButton.addEventListener("click", toggleSyncKeyVisibility);
+  els.syncKeyCopyButton.addEventListener("click", copySyncKey);
+  els.syncKeyForgetButton.addEventListener("click", forgetSyncKey);
+  els.cloudSyncButton.addEventListener("click", () => syncCloud({ silent: false, force: true }));
   els.reloadUpdateButton.addEventListener("click", applyPendingUpdate);
 }
 
@@ -274,7 +280,10 @@ function createDefaultState() {
       presetsVersion: PRESETS_VERSION,
       decks: [...DEFAULT_DECKS],
       blockedTerms: [],
-      shuffle: false
+      shuffle: false,
+      // v39〜: 設定ごとの最終変更日時と、デッキの追加・削除の記録（端末間の同期用）
+      fieldUpdatedAt: {},
+      deckLog: {}
     }
   };
 }
@@ -329,19 +338,90 @@ function normalizeLoadedState(input) {
     ? nextState.cards.filter((card) => card?.status !== "deleted")
     : [];
   const legacyDefaultInUse = activeCards.some((card) => deckKey(card.deck) === deckKey(LEGACY_DEFAULT_DECK_NAME));
-  nextState.settings.decks = normalizeDeckList(nextState.settings.decks || []).filter(
-    (deck) => legacyDefaultInUse || deckKey(deck) !== deckKey(LEGACY_DEFAULT_DECK_NAME)
-  );
-  if (!nextState.settings.decks.some((deck) => deckKey(deck) === deckKey(DEFAULT_DECK_NAME))) {
+  // v39〜: デッキの追加・削除の記録。削除済みのデッキは、カードが残っていない限り一覧に戻さない
+  // （以前は他の端末との同期で、削除したデッキや改名前の名前が復活していた）。
+  const deckLog = normalizeDeckLog(nextState.settings.deckLog);
+  nextState.settings.deckLog = deckLog;
+  const cardDecks = activeCards.filter((card) => card?.status === "active").map((card) => card.deck);
+  const cardDeckKeys = new Set(cardDecks.map(deckKey));
+  nextState.settings.decks = normalizeDeckList([...(nextState.settings.decks || []), ...cardDecks])
+    .filter((deck) => legacyDefaultInUse || deckKey(deck) !== deckKey(LEGACY_DEFAULT_DECK_NAME))
+    .filter((deck) => cardDeckKeys.has(deckKey(deck)) || !deckLog[deckKey(deck)]?.removed);
+  if (
+    !nextState.settings.decks.some((deck) => deckKey(deck) === deckKey(DEFAULT_DECK_NAME)) &&
+    !deckLog[deckKey(DEFAULT_DECK_NAME)]?.removed
+  ) {
     nextState.settings.decks.unshift(DEFAULT_DECK_NAME);
   }
+  if (nextState.settings.decks.length === 0) nextState.settings.decks.push(DEFAULT_DECK_NAME);
   // 復習間隔プリセットを最新版へ一度だけ移行する。保存済みの端末でも新しい間隔になる。
   if (Number(nextState.settings.presetsVersion || 0) < PRESETS_VERSION || !Array.isArray(nextState.settings.presets) || nextState.settings.presets.length === 0) {
     nextState.settings.presets = DEFAULT_PRESETS.map((preset) => ({ ...preset }));
     nextState.settings.presetsVersion = PRESETS_VERSION;
   }
+  // v39〜: 設定ごとの最終変更日時。端末間では新しく変えた方を採用する。
+  // 記録のない旧データで既定から変えてある設定には、古い固定の日時を付ける
+  // （既定のままの端末には勝ち、v39以降に変えた設定には負ける）。
+  const stamps = normalizeFieldStamps(nextState.settings.fieldUpdatedAt);
+  if (!stamps.presets && !isDefaultPresetList(nextState.settings.presets)) stamps.presets = LEGACY_SETTING_STAMP;
+  if (!stamps.shuffle && nextState.settings.shuffle) stamps.shuffle = LEGACY_SETTING_STAMP;
+  nextState.settings.fieldUpdatedAt = stamps;
+  nextState.settings.shuffle = Boolean(nextState.settings.shuffle);
   nextState.assets = normalizeAssets(nextState.assets);
   return nextState;
+}
+
+function isDefaultPresetList(presets) {
+  if (!Array.isArray(presets) || presets.length !== DEFAULT_PRESETS.length) return false;
+  return presets.every(
+    (preset, index) =>
+      preset?.label === DEFAULT_PRESETS[index].label && Number(preset?.minutes) === DEFAULT_PRESETS[index].minutes
+  );
+}
+
+function normalizeFieldStamps(value) {
+  const stamps = {};
+  if (!value || typeof value !== "object" || Array.isArray(value)) return stamps;
+  SYNCED_SETTING_FIELDS.forEach((field) => {
+    const at = normalizeText(value[field]);
+    if (at && !Number.isNaN(new Date(at).getTime())) stamps[field] = at;
+  });
+  return stamps;
+}
+
+function getStampTime(value) {
+  const time = new Date(value || 0).getTime();
+  return Number.isFinite(time) ? time : 0;
+}
+
+// 設定を変えたときに呼ぶ。端末間の同期で「新しく変えた方」を判断するため。
+function touchSettingsField(field) {
+  state.settings.fieldUpdatedAt = {
+    ...normalizeFieldStamps(state.settings.fieldUpdatedAt),
+    [field]: new Date().toISOString()
+  };
+}
+
+// デッキの追加・削除の記録を整える。キーはデッキ名（大文字小文字を区別しない）。
+function normalizeDeckLog(value) {
+  const log = {};
+  if (!value || typeof value !== "object" || Array.isArray(value)) return log;
+  Object.values(value).forEach((entry) => {
+    const name = normalizeDeckName(entry?.name);
+    const at = normalizeText(entry?.at);
+    if (!name || !at || Number.isNaN(new Date(at).getTime())) return;
+    const key = deckKey(name);
+    if (log[key] && getStampTime(log[key].at) >= getStampTime(at)) return;
+    log[key] = { name, at, removed: Boolean(entry?.removed) };
+  });
+  return log;
+}
+
+function recordDeckEvent(name, removed, at = new Date().toISOString()) {
+  const deck = normalizeDeckName(name);
+  if (!deck) return;
+  state.settings.deckLog = normalizeDeckLog(state.settings.deckLog);
+  state.settings.deckLog[deckKey(deck)] = { name: deck, at, removed: Boolean(removed) };
 }
 
 function saveState() {
@@ -702,12 +782,14 @@ function renderSettings() {
       const index = Number(field.closest("[data-preset-index]").dataset.presetIndex);
       const key = field.dataset.presetField;
       state.settings.presets[index][key] = key === "minutes" ? Math.max(1, Number(field.value)) : field.value;
+      touchSettingsField("presets");
       persistAndRender();
     });
   });
   els.presetEditor.querySelectorAll("[data-remove-preset]").forEach((button) => {
     button.addEventListener("click", () => {
       state.settings.presets.splice(Number(button.dataset.removePreset), 1);
+      touchSettingsField("presets");
       persistAndRender();
     });
   });
@@ -2107,6 +2189,7 @@ function createDeckFromForm(event) {
     return;
   }
   state.settings.decks.push(deck);
+  recordDeckEvent(deck, false);
   els.newDeckName.value = "";
   persistAndRender();
 }
@@ -2135,7 +2218,10 @@ function syncDecksFromCards() {
 function ensureDeckExists(value) {
   const deck = normalizeDeckName(value) || DEFAULT_DECK_NAME;
   if (!state.settings.decks) state.settings.decks = [];
-  if (!hasDeck(deck)) state.settings.decks.push(deck);
+  if (!hasDeck(deck)) {
+    state.settings.decks.push(deck);
+    recordDeckEvent(deck, false);
+  }
   return deck;
 }
 
@@ -2161,10 +2247,16 @@ function renameDeck(oldName, newNameValue) {
     return;
   }
 
+  // カードの更新日時も進める。これがないと他の端末に改名が届かない（同期は更新日時の新しい方を採用するため）。
+  const now = new Date().toISOString();
   state.settings.decks = getDeckNames().map((deck) => (deck === oldName ? nextName : deck));
   state.cards.forEach((card) => {
-    if (card.deck === oldName) card.deck = nextName;
+    if (card.deck !== oldName) return;
+    card.deck = nextName;
+    card.updatedAt = now;
   });
+  recordDeckEvent(oldName, true, now);
+  recordDeckEvent(nextName, false, now);
   persistAndRender();
 }
 
@@ -2179,6 +2271,7 @@ function removeDeck(deck) {
     return;
   }
   state.settings.decks = getDeckNames().filter((name) => name !== deck);
+  recordDeckEvent(deck, true);
   persistAndRender();
 }
 
@@ -2214,93 +2307,196 @@ function deckKey(value) {
   return normalizeDeckName(value).toLocaleLowerCase("ja-JP");
 }
 
-// ログイン不要モードで使う固定の同期キー。cloud-config.js に spaceId があれば有効。
-function getCloudSpaceId() {
-  return normalizeText(window.RECALLFORGE_SUPABASE?.spaceId || "");
+// ===== クラウド同期（v39〜：同期キー方式） =====
+// しくみ:
+// ・Supabase の表は公開キーから直接読み書きできない。読み書きはDBの関数（RPC）経由だけで、
+//   関数は「同期キー」を照合してから動く（supabase-setup.sql）。
+// ・同期キーはこの端末の localStorage にだけ保存する。リポジトリには置かない。
+// ・30秒ごとの確認は「版番号」だけを取りに行く小さな通信。クラウドの版番号が変わったときと、
+//   この端末のデータが前回の同期から変わったときだけ、本体をやり取りする。
+// ・画像の本体は別の表に置き、相手にない画像だけを送受信する。
+// ・書き込みには「読んだときの版番号」を付ける。他の端末が先に書いていたらDBが拒否するので、
+//   取り直してマージしてから書き直す（他の端末の変更を上書きで消さない）。
+// ・カードを消さないための安全弁は、この端末とDBの両方にある。
+
+function getSyncKey() {
+  try {
+    return normalizeSyncKey(localStorage.getItem(CLOUD_SYNC_KEY_STORAGE) || "");
+  } catch {
+    return "";
+  }
 }
 
-// ログイン不要モードでは、ログイン欄や同期先設定欄を隠して画面を簡潔にする。
-function applyPasswordlessCloudUI() {
-  ["cloudConfigForm", "cloudAuthForm", "cloudUploadButton", "cloudDownloadButton"].forEach((id) => {
-    document.getElementById(id)?.setAttribute("hidden", "");
-  });
+// 英数字だけを残して小文字にする（コピー時に入る空白や改行、大文字小文字の違いを吸収する）。
+function normalizeSyncKey(value) {
+  return String(value || "")
+    .replace(/[^0-9A-Za-z]/g, "")
+    .toLowerCase();
 }
 
-// spaceId が設定されていれば「ログインなしで自動同期する」モードになる。
-function isPasswordlessCloud() {
-  return Boolean(getCloudSpaceId());
+function hasSyncKey() {
+  return getSyncKey().length >= SYNC_KEY_MIN_LENGTH;
+}
+
+// 旧方式の保存項目を消す（同期先の手入力設定・自動ログイン用のパスワード・ログイン情報）。
+function removeLegacyCloudSecrets() {
+  try {
+    localStorage.removeItem(LEGACY_CLOUD_CONFIG_KEY);
+    localStorage.removeItem(LEGACY_CLOUD_REMEMBERED_LOGIN_KEY);
+    Object.keys(localStorage)
+      .filter((key) => key.startsWith(LEGACY_CLOUD_AUTH_STORAGE_PREFIX))
+      .forEach((key) => localStorage.removeItem(key));
+  } catch {
+    // localStorage が使えない環境では何もしない。
+  }
+}
+
+// 「前回の同期」の目印を消す。次の同期でクラウドの本体を取り直してマージする。
+function resetCloudSyncMarkers() {
+  try {
+    localStorage.removeItem(CLOUD_REVISION_KEY);
+    localStorage.removeItem(CLOUD_FINGERPRINT_KEY);
+    localStorage.removeItem(CLOUD_LAST_SYNC_KEY);
+  } catch {
+    // 消せなくても、次の同期で版番号の違いから取り直しになる。
+  }
+  cloudKnownAssetIds = null;
+  cloudAssetCheckDone = false;
+}
+
+function getKnownCloudRevision() {
+  const value = localStorage.getItem(CLOUD_REVISION_KEY);
+  if (value === null || value === "") return null;
+  const revision = Number(value);
+  return Number.isFinite(revision) ? revision : null;
+}
+
+function setCloudSyncMarkers(revision, fingerprint) {
+  if (Number.isFinite(revision)) localStorage.setItem(CLOUD_REVISION_KEY, String(revision));
+  if (fingerprint) localStorage.setItem(CLOUD_FINGERPRINT_KEY, fingerprint);
+}
+
+function markCloudChecked() {
+  localStorage.setItem(CLOUD_LAST_SYNC_KEY, new Date().toISOString());
 }
 
 function initCloudSync() {
-  renderCloudConfigInputs();
-  renderCloudLoginInputs();
+  removeLegacyCloudSecrets();
   bindCloudLifecycleSync();
   cloudClient = createCloudClient();
+  renderSyncKeyInput();
   renderCloudStatus();
-  if (!cloudClient) return;
+  if (!cloudClient || !hasSyncKey()) return;
+  startCloudPeriodicSync();
+  queueCloudAutoSync(300);
+}
 
-  // ログイン不要モード：認証を使わず、起動と同時に自動同期を始める。
-  if (isPasswordlessCloud()) {
-    applyPasswordlessCloudUI();
-    startCloudPeriodicSync();
-    queueCloudAutoSync(300);
+function renderSyncKeyInput() {
+  if (!els.syncKeyInput) return;
+  const key = getSyncKey();
+  els.syncKeyInput.value = key;
+  els.syncKeyInput.type = "password";
+  const connected = key.length >= SYNC_KEY_MIN_LENGTH;
+  if (els.syncKeySaveButton) els.syncKeySaveButton.textContent = connected ? "キーを変えて接続し直す" : "この端末を接続";
+  if (els.syncKeyRevealButton) {
+    els.syncKeyRevealButton.hidden = !connected;
+    els.syncKeyRevealButton.textContent = "キーを表示";
+  }
+  if (els.syncKeyCopyButton) els.syncKeyCopyButton.hidden = !connected;
+  if (els.syncKeyForgetButton) els.syncKeyForgetButton.hidden = !connected;
+  if (els.cloudSyncButton) els.cloudSyncButton.disabled = !connected;
+}
+
+async function connectSyncKey(event) {
+  event?.preventDefault?.();
+  clearCloudError();
+  const key = normalizeSyncKey(els.syncKeyInput.value);
+  if (key.length < SYNC_KEY_MIN_LENGTH) {
+    showMessage("同期キーを確認してください", "Supabaseで発行した40文字の英数字を、そのまま貼り付けてください。");
     return;
   }
-
-  cloudAuthSubscription?.unsubscribe?.();
-  const authListener = cloudClient.auth.onAuthStateChange((_event, session) => {
-    cloudSession = session;
+  // 保存する前に、キーが正しいかをクラウドに確かめる。
+  try {
+    const client = requireCloudClient();
+    cloudBusy = true;
     renderCloudStatus();
-    if (session?.user) {
-      startCloudPeriodicSync();
-      queueCloudAutoSync(300);
-    } else {
-      stopCloudPeriodicSync();
-    }
-  });
-  cloudAuthSubscription = authListener?.data?.subscription || null;
-
-  cloudClient.auth.getSession().then(({ data }) => {
-    cloudSession = data.session;
+    await callCloudRpc(client, "recallforge_head", { p_key: key });
+  } catch (error) {
+    cloudBusy = false;
+    const message = getFriendlyCloudErrorMessage(error);
+    showCloudError(message);
+    showMessage("接続できませんでした", message);
+    return;
+  } finally {
+    cloudBusy = false;
     renderCloudStatus();
-    if (cloudSession?.user) {
-      startCloudPeriodicSync();
-      queueCloudAutoSync(300);
-      return;
-    }
-    stopCloudPeriodicSync();
-    attemptRememberedCloudLogin();
-  });
+  }
+
+  if (getSyncKey() !== key) resetCloudSyncMarkers();
+  localStorage.setItem(CLOUD_SYNC_KEY_STORAGE, key);
+  renderSyncKeyInput();
+  startCloudPeriodicSync();
+  const ok = await syncCloud({ silent: true, force: true });
+  if (ok) {
+    showMessage(
+      "接続しました",
+      "この端末とクラウドのカードを同期しました。ほかの端末でも、同じ同期キーを入力してください。"
+    );
+  } else {
+    showMessage("同期に失敗しました", cloudStatusOverride || "しばらくしてから「今すぐ同期」を押してください。");
+  }
 }
 
-function renderCloudConfigInputs() {
-  const config = getCloudConfig();
-  if (els.supabaseUrl) els.supabaseUrl.value = config.url;
-  if (els.supabaseAnonKey) els.supabaseAnonKey.value = config.anonKey;
+function toggleSyncKeyVisibility() {
+  if (!els.syncKeyInput) return;
+  const reveal = els.syncKeyInput.type === "password";
+  els.syncKeyInput.type = reveal ? "text" : "password";
+  els.syncKeyRevealButton.textContent = reveal ? "キーを隠す" : "キーを表示";
 }
 
-function renderCloudLoginInputs() {
-  const credentials = getRememberedCloudCredentials();
-  const defaultEmail = normalizeText(window.RECALLFORGE_SUPABASE?.defaultEmail);
-  if (els.cloudEmail && !els.cloudEmail.value) els.cloudEmail.value = credentials?.email || defaultEmail;
-  if (credentials?.password && els.cloudPassword && !els.cloudPassword.value) els.cloudPassword.value = credentials.password;
-  if (els.rememberCloudLogin) els.rememberCloudLogin.checked = true;
-  renderCloudMemoryStatus();
+async function copySyncKey() {
+  const key = getSyncKey();
+  if (!key) return;
+  try {
+    await navigator.clipboard.writeText(key);
+    showMessage(
+      "同期キーをコピーしました",
+      "ほかの端末の 設定 → クラウド同期 に貼り付けてください。人目に触れる場所には貼らないでください。"
+    );
+  } catch {
+    els.syncKeyInput.type = "text";
+    els.syncKeyRevealButton.textContent = "キーを隠す";
+    els.syncKeyInput.select();
+    showMessage("コピーできませんでした", "表示したキーを長押し（または選択）してコピーしてください。");
+  }
 }
 
-function renderCloudMemoryStatus() {
-  if (!els.cloudMemoryStatus) return;
-  const credentials = getRememberedCloudCredentials();
-  els.cloudMemoryStatus.textContent = credentials
-    ? `自動ログイン: この端末に保存済み (${credentials.email})`
-    : "自動ログイン: 未保存。初回ログインに成功すると、この端末に保存されます。";
+function forgetSyncKey() {
+  if (
+    !window.confirm(
+      "この端末の同期を解除しますか？\nこの端末のカードは残ります。クラウドのデータも消えません。もう一度つなぐときは同期キーが必要です。"
+    )
+  ) {
+    return;
+  }
+  localStorage.removeItem(CLOUD_SYNC_KEY_STORAGE);
+  resetCloudSyncMarkers();
+  stopCloudPeriodicSync();
+  clearCloudError();
+  renderSyncKeyInput();
+  renderCloudStatus();
 }
 
 function bindCloudLifecycleSync() {
   if (cloudLifecycleListenersBound) return;
   cloudLifecycleListenersBound = true;
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) queueCloudResumeSync();
+    if (document.hidden) {
+      // アプリを閉じる・切り替える直前に、未送信の変更があれば送っておく。
+      if (hasSyncKey() && hasUnsentLocalChanges()) syncCloud({ silent: true });
+      return;
+    }
+    queueCloudResumeSync();
   });
   window.addEventListener("focus", queueCloudResumeSync);
   window.addEventListener("online", () => queueCloudAutoSync(300));
@@ -2326,81 +2522,38 @@ function stopCloudPeriodicSync() {
   cloudPeriodicSyncTimer = null;
 }
 
+// 接続先は cloud-config.js の URL と公開キーだけを使う（端末ごとの手入力は廃止）。
 function getCloudConfig() {
   const defaults = window.RECALLFORGE_SUPABASE || {};
-  try {
-    const stored = JSON.parse(localStorage.getItem(CLOUD_CONFIG_KEY) || "{}");
-    return {
-      url: normalizeSupabaseUrl(stored.url || defaults.url),
-      anonKey: normalizeText(stored.anonKey || defaults.anonKey)
-    };
-  } catch {
-    return {
-      url: normalizeSupabaseUrl(defaults.url),
-      anonKey: normalizeText(defaults.anonKey)
-    };
-  }
-}
-
-function saveCloudConfig(event) {
-  event.preventDefault();
-  clearCloudError();
-  const config = {
-    url: normalizeSupabaseUrl(els.supabaseUrl.value),
-    anonKey: normalizeText(els.supabaseAnonKey.value)
-  };
-  if (!config.url || !config.anonKey) {
-    setCloudStatus("同期先URLと公開キーを入力してください。", "error");
-    return;
-  }
-  localStorage.setItem(CLOUD_CONFIG_KEY, JSON.stringify(config));
-  renderCloudConfigInputs();
-  cloudClient = createCloudClient();
-  cloudSession = null;
-  cloudAutoLoginAttempted = false;
-  stopCloudPeriodicSync();
-  initCloudSync();
-  showMessage("同期先を保存しました", "ログインすると、この端末のカードをクラウド同期できます。");
-}
-
-function resetCloudConfig() {
-  clearCloudError();
-  if (!restoreDefaultCloudConfig()) return;
-  showMessage("同期先を標準設定に戻しました", "もう一度ログインしてください。");
-}
-
-function restoreDefaultCloudConfig() {
-  const defaults = window.RECALLFORGE_SUPABASE || {};
-  const config = {
+  return {
     url: normalizeSupabaseUrl(defaults.url),
     anonKey: normalizeText(defaults.anonKey)
   };
-  if (!config.url || !config.anonKey) {
-    setCloudStatus("標準の同期先がまだ設定されていません。", "error");
-    return;
-  }
-  localStorage.setItem(CLOUD_CONFIG_KEY, JSON.stringify(config));
-  renderCloudConfigInputs();
-  cloudClient = createCloudClient();
-  cloudSession = null;
-  cloudAutoLoginAttempted = false;
-  stopCloudPeriodicSync();
-  initCloudSync();
-  return true;
 }
 
 function createCloudClient() {
   const config = getCloudConfig();
   if (!config.url || !config.anonKey) return null;
   if (!window.supabase?.createClient) return null;
-  return window.supabase.createClient(normalizeSupabaseUrl(config.url), config.anonKey, {
+  return window.supabase.createClient(config.url, config.anonKey, {
     auth: {
-      persistSession: true,
-      autoRefreshToken: true,
-      detectSessionInUrl: true,
-      storageKey: "recallforge-supabase-auth"
+      persistSession: false,
+      autoRefreshToken: false,
+      detectSessionInUrl: false
     }
   });
+}
+
+function requireCloudClient() {
+  if (!cloudClient) cloudClient = createCloudClient();
+  if (!cloudClient) throw new Error("同期の準備ができていません。通信環境を確認してから、もう一度お試しください。");
+  return cloudClient;
+}
+
+async function callCloudRpc(client, name, params) {
+  const { data, error } = await client.rpc(name, params);
+  if (error) throw error;
+  return data;
 }
 
 function renderCloudStatus() {
@@ -2415,38 +2568,22 @@ function renderCloudStatus() {
   }
   const config = getCloudConfig();
   if (!config.url || !config.anonKey) {
-    setCloudStatus("未設定: Supabase URLと公開キーを保存してください。", "");
+    setCloudStatus("未設定: cloud-config.js に Supabase のURLと公開キーがありません。", "");
     return;
   }
   if (!window.supabase?.createClient) {
     setCloudStatus("同期ライブラリを読み込めません。通信環境を確認してください。", "error");
     return;
   }
-  if (isPasswordlessCloud()) {
-    if (!cloudClient) {
-      setCloudStatus("同期の準備中です。", "");
-      return;
-    }
-    const lastSyncAt = localStorage.getItem(CLOUD_LAST_SYNC_KEY);
+  if (!hasSyncKey()) {
     setCloudStatus(
-      `自動同期: 有効（ログイン不要）${lastSyncAt ? ` / 最終同期 ${formatDateTime(lastSyncAt)}` : ""}`,
-      "online"
+      "未接続: 同期キーを入力して「この端末を接続」を押してください。カードはこの端末には保存されています。",
+      ""
     );
     return;
   }
-  if (!cloudClient) {
-    setCloudStatus("同期先は保存済みです。ログインしてください。", "");
-    return;
-  }
-  if (!cloudSession?.user) {
-    setCloudStatus("未ログイン: 同期するにはログインしてください。", "");
-    return;
-  }
-  const lastSync = localStorage.getItem(CLOUD_LAST_SYNC_KEY);
-  setCloudStatus(
-    `ログイン中: ${cloudSession.user.email || "アカウント"}${lastSync ? ` / 最終同期 ${formatDateTime(lastSync)}` : ""}`,
-    "online"
-  );
+  const lastSyncAt = localStorage.getItem(CLOUD_LAST_SYNC_KEY);
+  setCloudStatus(`自動同期: 有効${lastSyncAt ? ` / 最終確認 ${formatDateTime(lastSyncAt)}` : ""}`, "online");
 }
 
 function setCloudStatus(message, tone) {
@@ -2464,332 +2601,184 @@ function showCloudError(message) {
   setCloudStatus(message, "error");
 }
 
-async function signUpToCloud() {
-  try {
-    clearCloudError();
-    const client = requireCloudClient();
-    const credentials = getCloudCredentials();
-    cloudBusy = true;
-    renderCloudStatus();
-    const { data, error } = await client.auth.signUp(credentials);
-    if (error) throw error;
-    cloudSession = data.session || cloudSession;
-    rememberCloudCredentials(credentials);
-    if (cloudSession?.user) startCloudPeriodicSync();
-    renderCloudStatus();
-    showMessage("アカウントを作成しました", "確認メールが届いた場合は、メール内のリンクを開いてからログインしてください。");
-  } catch (error) {
-    const message = getFriendlyCloudErrorMessage(error);
-    recoverCloudConfigIfInvalidKey(error);
-    showCloudError(message);
-    showMessage("アカウント作成に失敗しました", message);
-  } finally {
-    cloudBusy = false;
-    renderCloudStatus();
-  }
-}
-
-async function signInToCloud() {
-  try {
-    clearCloudError();
-    const client = requireCloudClient();
-    const credentials = getCloudCredentials();
-    cloudBusy = true;
-    renderCloudStatus();
-    const { data, error } = await client.auth.signInWithPassword(credentials);
-    if (error) throw error;
-    cloudSession = data.session;
-    rememberCloudCredentials(credentials);
-    startCloudPeriodicSync();
-    renderCloudStatus();
-    await syncCloud({ mode: "merge", silent: true });
-    showMessage("ログインしました", "この端末とクラウドのカードを同期しました。");
-  } catch (error) {
-    const message = getFriendlyCloudErrorMessage(error);
-    recoverCloudConfigIfInvalidKey(error);
-    showCloudError(message);
-    showMessage("ログインに失敗しました", message);
-  } finally {
-    cloudBusy = false;
-    renderCloudStatus();
-  }
-}
-
-async function signOutFromCloud() {
-  try {
-    clearCloudError();
-    const client = requireCloudClient();
-    cloudBusy = true;
-    renderCloudStatus();
-    const { error } = await client.auth.signOut();
-    if (error) throw error;
-    cloudSession = null;
-    stopCloudPeriodicSync();
-    forgetRememberedCloudCredentials();
-    showMessage("ログアウトしました", "この端末のローカルデータは残っています。");
-  } catch (error) {
-    const message = getFriendlyCloudErrorMessage(error);
-    showCloudError(message);
-    showMessage("ログアウトに失敗しました", message);
-  } finally {
-    cloudBusy = false;
-    renderCloudStatus();
-  }
-}
-
-function requireCloudClient() {
-  if (!cloudClient) cloudClient = createCloudClient();
-  if (!cloudClient) throw new Error("先に同期先URLと公開キーを保存してください。");
-  return cloudClient;
-}
-
-function getCloudCredentials() {
-  const remembered = getRememberedCloudCredentials();
-  const email = normalizeText(els.cloudEmail.value) || remembered?.email || "";
-  const password = normalizeText(els.cloudPassword.value) || remembered?.password || "";
-  if (email && els.cloudEmail && !els.cloudEmail.value) els.cloudEmail.value = email;
-  if (password && els.cloudPassword && !els.cloudPassword.value) els.cloudPassword.value = password;
-  if (!email || !password) throw new Error("メールとパスワードを入力してください。");
-  return { email, password };
-}
-
-async function attemptRememberedCloudLogin() {
-  if (cloudAutoLoginAttempted || cloudBusy || cloudSession?.user || !cloudClient) return;
-  const credentials = getRememberedCloudCredentials();
-  if (!credentials) return;
-  cloudAutoLoginAttempted = true;
-  try {
-    clearCloudError();
-    cloudBusy = true;
-    renderCloudStatus();
-    const { data, error } = await cloudClient.auth.signInWithPassword(credentials);
-    if (error) throw error;
-    cloudSession = data.session;
-    startCloudPeriodicSync();
-    renderCloudStatus();
-    await syncCloud({ mode: "merge", silent: true });
-  } catch (error) {
-    const message = getFriendlyCloudErrorMessage(error);
-    recoverCloudConfigIfInvalidKey(error);
-    if (message.includes("メールアドレスまたはパスワード")) {
-      forgetRememberedCloudCredentials();
-    }
-    showCloudError(`自動ログインに失敗しました。${message}`);
-  } finally {
-    cloudBusy = false;
-    renderCloudStatus();
-  }
-}
-
-function getRememberedCloudCredentials() {
-  try {
-    const parsed = JSON.parse(localStorage.getItem(CLOUD_REMEMBERED_LOGIN_KEY) || "null");
-    const email = normalizeText(parsed?.email);
-    const password = normalizeText(parsed?.password);
-    if (!email || !password) return null;
-    return { email, password };
-  } catch {
-    return null;
-  }
-}
-
-function rememberCloudCredentials(credentials) {
-  if (!els.rememberCloudLogin?.checked) {
-    forgetRememberedCloudCredentials();
-    return;
-  }
-  localStorage.setItem(
-    CLOUD_REMEMBERED_LOGIN_KEY,
-    JSON.stringify({
-      email: normalizeText(credentials.email),
-      password: normalizeText(credentials.password),
-      savedAt: new Date().toISOString()
-    })
-  );
-  renderCloudMemoryStatus();
-}
-
-function forgetRememberedCloudCredentials() {
-  localStorage.removeItem(CLOUD_REMEMBERED_LOGIN_KEY);
-  if (els.rememberCloudLogin) els.rememberCloudLogin.checked = false;
-  renderCloudMemoryStatus();
-}
-
 function queueCloudAutoSync(delay = 1500) {
-  if (suppressCloudAutoSync || !cloudClient) return;
-  // ログイン不要モードでは常に同期可。通常モードではログイン済みのときだけ。
-  if (!isPasswordlessCloud() && !cloudSession?.user) return;
+  if (suppressCloudAutoSync || !cloudClient || !hasSyncKey()) return;
   window.clearTimeout(cloudAutoSyncTimer);
   cloudAutoSyncTimer = window.setTimeout(() => {
-    syncCloud({ mode: "merge", silent: true });
+    syncCloud({ silent: true });
   }, delay);
 }
 
-async function syncCloud({ mode, silent = false }) {
+// 同期を1本ずつ実行する。実行中に頼まれた同期は、終わったあとにもう一度だけ行う。
+async function syncCloud(options = {}) {
   if (cloudSyncInFlight) {
-    if (!silent) await cloudSyncInFlight;
-    return;
+    if (options.silent !== false && !options.force) {
+      cloudSyncRequestedAgain = true;
+      return false;
+    }
+    while (cloudSyncInFlight) {
+      await cloudSyncInFlight.catch(() => {});
+    }
   }
-  cloudSyncInFlight = runCloudSync({ mode, silent });
+  cloudSyncInFlight = runCloudSync(options);
   try {
-    await cloudSyncInFlight;
+    return await cloudSyncInFlight;
   } finally {
     cloudSyncInFlight = null;
+    if (cloudSyncRequestedAgain) {
+      cloudSyncRequestedAgain = false;
+      queueCloudAutoSync(CLOUD_LOCAL_SYNC_DELAY_MS);
+    }
   }
 }
 
-async function runCloudSync({ mode, silent = false }) {
+async function runCloudSync({ silent = true, force = false } = {}) {
+  const key = getSyncKey();
+  if (key.length < SYNC_KEY_MIN_LENGTH) {
+    renderCloudStatus();
+    return false;
+  }
   try {
     clearCloudError();
     const client = requireCloudClient();
-    const owner = await resolveCloudOwner(client);
-    await ensureImageAssetStorageReady();
-    cloudBusy = true;
-    renderCloudStatus();
+    for (let attempt = 1; attempt <= CLOUD_MAX_CONFLICT_RETRIES; attempt += 1) {
+      // 1. 版番号だけを確認する（小さな通信）。
+      const head = await callCloudRpc(client, "recallforge_head", { p_key: key });
+      const remoteRevision = Number(head?.revision);
+      const knownRevision = getKnownCloudRevision();
+      const remoteChanged = knownRevision === null || remoteRevision !== knownRevision;
+      const lastFingerprint = localStorage.getItem(CLOUD_FINGERPRINT_KEY) || "";
+      const localChanged = getCloudFingerprint(serializeCloudState(state)) !== lastFingerprint;
 
-    const remoteState = await fetchCloudState(client, owner);
-    if (mode === "download") {
-      if (!remoteState) throw new Error("クラウド側に同期データがまだありません。");
-      applySyncedState(mergeAppStates(state, remoteState));
-    } else {
-      // 「今すぐ同期」「この端末を保存」いずれの場合も、クラウド側のカードを消さないよう
-      // 必ずリモートとマージ（和集合）してから書き戻す。これにより、空の端末や
-      // 別ブラウザで開いた直後でも、クラウドのカードを誤って上書きすることはない。
-      const merged = remoteState ? mergeAppStates(state, remoteState) : serializeAppState(state);
-      applySyncedState(merged);
-      await upsertCloudStateSafely(client, owner, serializeAppState(state), remoteState);
+      if (!force && !remoteChanged && !localChanged) {
+        // どちらも変わっていない。画像の確認だけ、起動後に1回行う。
+        if (!cloudAssetCheckDone) {
+          await syncCloudAssets(client, key, { upload: true, download: true });
+          cloudAssetCheckDone = true;
+        }
+        markCloudChecked();
+        return true;
+      }
+
+      cloudBusy = true;
+      renderCloudStatus();
+      await ensureImageAssetStorageReady();
+
+      // 2. クラウドが変わっていれば本体を取り、この端末のデータとマージする。
+      let baseRevision = remoteRevision;
+      let remoteState = null;
+      if (remoteChanged || force) {
+        const pulled = await callCloudRpc(client, "recallforge_pull", { p_key: key });
+        remoteState = pulled?.state && typeof pulled.state === "object" ? pulled.state : {};
+        baseRevision = Number(pulled?.revision);
+        applySyncedState(mergeCloudStates(state, remoteState), { persistAssets: false });
+      }
+
+      // 3. マージ後のデータがクラウドと違うときだけ書き込む。
+      const payload = serializeCloudState(state);
+      const payloadFingerprint = getCloudFingerprint(payload);
+      const cloudFingerprint = remoteState ? getCloudFingerprint(serializeCloudState(remoteState)) : lastFingerprint;
+      if (payloadFingerprint !== cloudFingerprint) {
+        // 画像は先に送る（ほかの端末がカードを受け取ったとき、画像も取れるように）。
+        await syncCloudAssets(client, key, { upload: true });
+        // 端末側の安全弁：カードの件数がクラウドより減る書き込みはしない。
+        const remoteCount = Math.max(
+          Number(head?.cardCount) || 0,
+          Array.isArray(remoteState?.cards) ? remoteState.cards.length : 0
+        );
+        if (remoteCount > 0 && payload.cards.length < remoteCount) {
+          throw new Error("RF_CARD_LOSS");
+        }
+        let pushed;
+        try {
+          pushed = await callCloudRpc(client, "recallforge_push", {
+            p_key: key,
+            p_state: payload,
+            p_base_revision: baseRevision,
+            p_device_id: getCloudDeviceId()
+          });
+        } catch (error) {
+          // 他の端末が先に書き込んでいた。取り直してマージし、もう一度書く。
+          if (isCloudConflictError(error) && attempt < CLOUD_MAX_CONFLICT_RETRIES) continue;
+          throw error;
+        }
+        setCloudSyncMarkers(Number(pushed?.revision), payloadFingerprint);
+      } else {
+        setCloudSyncMarkers(baseRevision, cloudFingerprint);
+      }
+
+      // 4. この端末にない画像を受け取る。
+      if (remoteState || !cloudAssetCheckDone) {
+        await syncCloudAssets(client, key, { upload: !cloudAssetCheckDone, download: true });
+        cloudAssetCheckDone = true;
+      }
+      markCloudChecked();
+      renderAll();
+      if (!silent) showMessage("同期しました", "この端末とクラウドのデータを同期しました。");
+      return true;
     }
-
-    localStorage.setItem(CLOUD_LAST_SYNC_KEY, new Date().toISOString());
-    renderAll();
-    renderCloudStatus();
-    if (!silent) showMessage("同期しました", "この端末とクラウドのデータを同期しました。");
+    throw new Error("RF_CONFLICT");
   } catch (error) {
     const message = getFriendlyCloudErrorMessage(error);
-    recoverCloudConfigIfInvalidKey(error);
+    // カードが減る書き込みを止めたときは、次の同期でクラウドの本体を取り直してマージする。
+    if (isCloudCardLossError(error)) resetCloudSyncMarkers();
     showCloudError(message);
     if (!silent) showMessage("同期に失敗しました", message);
+    return false;
   } finally {
     cloudBusy = false;
     renderCloudStatus();
   }
 }
 
+// 前回の同期のあと、この端末のデータが変わったか。
+function hasUnsentLocalChanges() {
+  try {
+    return getCloudFingerprint(serializeCloudState(state)) !== (localStorage.getItem(CLOUD_FINGERPRINT_KEY) || "");
+  } catch {
+    return false;
+  }
+}
+
+function isCloudConflictError(error) {
+  return String(error?.message || "").includes("RF_CONFLICT");
+}
+
+function isCloudCardLossError(error) {
+  const message = String(error?.message || "");
+  return message.includes("RF_CARD_LOSS") || message.includes("RF_REVIEW_LOSS");
+}
+
 function getFriendlyCloudErrorMessage(error) {
-  const message = error?.message || "同期設定を確認してください。";
+  const message = String(error?.message || "");
+  const code = String(error?.code || "");
+  if (message.includes("RF_BAD_KEY")) {
+    return "同期キーが違います。Supabaseで発行したキーを、もう一度貼り付けてください（再発行した場合は新しいキーが必要です）。";
+  }
+  if (isCloudCardLossError(error)) {
+    return "安全のため同期を中止しました（カードや学習履歴が減る書き込みを防ぎました）。次の同期でクラウドのデータを取り込み直します。";
+  }
+  if (message.includes("RF_CONFLICT")) {
+    return "ほかの端末の保存と重なりました。少し待つと自動でやり直します。";
+  }
+  if (message.includes("RF_BAD_STATE") || message.includes("RF_BAD_ASSETS")) {
+    return "同期データの形が正しくありません。アプリを最新版に更新してから、もう一度お試しください。";
+  }
   if (
-    message.includes(CLOUD_SPACE_TABLE) ||
+    code === "PGRST202" ||
+    message.includes("Could not find the function") ||
     message.includes("schema cache") ||
-    message.includes("does not exist") ||
-    message.includes("relation")
+    message.includes("permission denied for function")
   ) {
-    return "同期用のテーブルがまだ用意されていません。Supabaseの管理画面で初期設定SQLを1回だけ実行してください（手順はアプリの案内を参照）。実行後は自動で同期されます。";
+    return "Supabase側の準備がまだです。管理画面の SQL Editor で supabase-setup.sql を1回実行してください。";
   }
-  if (isInvalidApiKeyError(error)) {
-    return "iPhoneに保存されているSupabase公開キーが違います。標準設定に戻したので、もう一度ログインを押してください。";
+  if (message.includes("Invalid API key") || message.includes("Invalid api key")) {
+    return "Supabaseの公開キーが正しくありません。cloud-config.js を確認してください。";
   }
-  if (message.includes("Invalid login credentials")) {
-    return "メールアドレスまたはパスワードが違います。入力内容を確認してください。";
+  if (message.includes("Failed to fetch") || message.includes("NetworkError") || message.includes("Load failed")) {
+    return "通信に失敗しました。インターネットにつながっているか確認してください。つながれば自動で同期します。";
   }
-  if (message.includes("Email not confirmed")) {
-    return "メール確認が終わっていません。Supabaseから届いた確認メールを開いてから、もう一度ログインしてください。";
-  }
-  if (message.includes("Auth session missing")) {
-    return "ログインが完了していません。メールとパスワードを入力して、先にログインを押してください。";
-  }
-  if (message.includes("Failed to fetch") || message.includes("NetworkError")) {
-    return "通信に失敗しました。iPhoneがインターネットにつながっているか、同期先URLが正しいか確認してください。";
-  }
-  if (message.includes("row-level security") || message.includes("violates row-level security")) {
-    return "Supabaseの同期ルールが保存を止めています。同期用SQLをSupabaseで実行してから、もう一度保存してください。";
-  }
-  return message;
-}
-
-function isInvalidApiKeyError(error) {
-  const message = error?.message || "";
-  return message.includes("Invalid API key") || message.includes("Invalid api key");
-}
-
-function recoverCloudConfigIfInvalidKey(error) {
-  if (!isInvalidApiKeyError(error)) return;
-  restoreDefaultCloudConfig();
-}
-
-async function getCloudUser(client) {
-  const { data, error } = await client.auth.getUser();
-  if (error) throw error;
-  if (!data.user) throw new Error("ログインしてください。");
-  return data.user;
-}
-
-// 同期の宛先を決める。spaceId があればログイン不要の共有キー、なければログインユーザー。
-async function resolveCloudOwner(client) {
-  if (isPasswordlessCloud()) {
-    return { kind: "space", key: getCloudSpaceId() };
-  }
-  const user = await getCloudUser(client);
-  return { kind: "user", key: user.id };
-}
-
-async function fetchCloudState(client, owner) {
-  if (owner.kind === "space") {
-    const { data, error } = await client
-      .from(CLOUD_SPACE_TABLE)
-      .select("state")
-      .eq("space_id", owner.key)
-      .limit(1);
-    if (error) throw error;
-    return data?.[0]?.state || null;
-  }
-  const { data, error } = await client
-    .from(CLOUD_TABLE)
-    .select("state")
-    .eq("user_id", owner.key)
-    .limit(1);
-  if (error) throw error;
-  return data?.[0]?.state || null;
-}
-
-// クラウドへ書き込む前の最終安全弁。
-// 正常なマージはリモートの全カード（削除済みの記録も含む）を必ず引き継ぐため、
-// 書き込むカードの記録件数がリモートより減ることはない。もし減っているなら
-// 何らかの異常なので、クラウドのデータを守るために書き込みを中止する。
-async function upsertCloudStateSafely(client, owner, payload, remoteState) {
-  const remoteCards = Array.isArray(remoteState?.cards) ? remoteState.cards.length : 0;
-  const nextCards = Array.isArray(payload?.cards) ? payload.cards.length : 0;
-  if (remoteCards > 0 && nextCards < remoteCards) {
-    throw new Error(
-      "安全のため同期を中止しました（カードが減る書き込みを防ぎました）。ページを再読み込みしてから、もう一度お試しください。"
-    );
-  }
-  await upsertCloudState(client, owner, payload);
-}
-
-async function upsertCloudState(client, owner, payload) {
-  if (owner.kind === "space") {
-    const { error } = await client.from(CLOUD_SPACE_TABLE).upsert(
-      {
-        space_id: owner.key,
-        state: payload,
-        device_id: getCloudDeviceId(),
-        updated_at: new Date().toISOString()
-      },
-      { onConflict: "space_id" }
-    );
-    if (error) throw error;
-    return;
-  }
-  const { error } = await client.from(CLOUD_TABLE).upsert(
-    {
-      user_id: owner.key,
-      state: payload,
-      device_id: getCloudDeviceId(),
-      client_updated_at: new Date().toISOString()
-    },
-    { onConflict: "user_id" }
-  );
-  if (error) throw error;
+  return message || "同期できませんでした。しばらくしてから、もう一度お試しください。";
 }
 
 function getCloudDeviceId() {
@@ -2801,6 +2790,109 @@ function getCloudDeviceId() {
   return id;
 }
 
+// ---- 画像の同期（別テーブル。相手にない画像だけを送受信する） ----
+
+function getReferencedImageIds(cards) {
+  const ids = new Set();
+  (cards || []).forEach((card) => {
+    `${card?.front || ""}\n${card?.back || ""}`.replace(/recallforge-image:([A-Za-z0-9_-]+)/g, (_match, id) => {
+      ids.add(id);
+      return "";
+    });
+  });
+  return ids;
+}
+
+async function getCloudKnownAssetIds(client, key) {
+  if (cloudKnownAssetIds) return cloudKnownAssetIds;
+  const ids = await callCloudRpc(client, "recallforge_asset_ids", { p_key: key });
+  cloudKnownAssetIds = new Set(Array.isArray(ids) ? ids : []);
+  return cloudKnownAssetIds;
+}
+
+async function syncCloudAssets(client, key, { upload = false, download = false } = {}) {
+  await ensureImageAssetStorageReady();
+  if (upload) await uploadMissingCloudAssets(client, key);
+  if (download) await downloadMissingCloudAssets(client, key);
+}
+
+async function uploadMissingCloudAssets(client, key) {
+  const referenced = getReferencedImageIds(state.cards);
+  if (referenced.size === 0) return;
+  const known = await getCloudKnownAssetIds(client, key);
+  const pending = [...referenced]
+    .map((id) => state.assets?.[id])
+    .filter((asset) => asset?.id && isSupportedImageDataUrl(asset.dataUrl) && !known.has(asset.id));
+  let batch = [];
+  let batchChars = 0;
+  const flush = async () => {
+    if (batch.length === 0) return;
+    await callCloudRpc(client, "recallforge_put_assets", { p_key: key, p_assets: batch });
+    batch.forEach((asset) => known.add(asset.id));
+    batch = [];
+    batchChars = 0;
+  };
+  for (const asset of pending) {
+    if (
+      batch.length > 0 &&
+      (batchChars + asset.dataUrl.length > CLOUD_ASSET_UPLOAD_BATCH_CHARS || batch.length >= CLOUD_ASSET_UPLOAD_BATCH_COUNT)
+    ) {
+      await flush();
+    }
+    batch.push({
+      id: asset.id,
+      dataUrl: asset.dataUrl,
+      mimeType: asset.mimeType || getDataUrlMimeType(asset.dataUrl),
+      byteSize: asset.byteSize || getDataUrlApproxByteSize(asset.dataUrl),
+      createdAt: asset.createdAt
+    });
+    batchChars += asset.dataUrl.length;
+  }
+  await flush();
+}
+
+async function downloadMissingCloudAssets(client, key) {
+  const missing = [...getReferencedImageIds(getActiveCards())].filter(
+    (id) => !isSupportedImageDataUrl(state.assets?.[id]?.dataUrl)
+  );
+  if (missing.length === 0) return;
+  let received = 0;
+  for (let index = 0; index < missing.length; index += CLOUD_ASSET_FETCH_BATCH) {
+    const rows = await callCloudRpc(client, "recallforge_get_assets", {
+      p_key: key,
+      p_ids: missing.slice(index, index + CLOUD_ASSET_FETCH_BATCH)
+    });
+    for (const row of Array.isArray(rows) ? rows : []) {
+      if (!row?.id || !isSupportedImageDataUrl(row.dataUrl)) continue;
+      const asset = {
+        id: row.id,
+        dataUrl: row.dataUrl,
+        createdAt: normalizeText(row.createdAt) || new Date().toISOString(),
+        mimeType: row.mimeType || getDataUrlMimeType(row.dataUrl),
+        byteSize: row.byteSize || getDataUrlApproxByteSize(row.dataUrl)
+      };
+      if (!state.assets) state.assets = {};
+      state.assets[asset.id] = asset;
+      cloudKnownAssetIds?.add(asset.id);
+      await saveAssetToIndexedDb(asset).catch(() => {});
+      received += 1;
+    }
+  }
+  if (received > 0) {
+    // 画像の受け取りはこの端末の変更ではないので、同期の予約はしない。
+    suppressCloudAutoSync = true;
+    try {
+      saveState();
+    } finally {
+      suppressCloudAutoSync = false;
+    }
+    renderAll();
+  }
+}
+
+// ---- 同期データの形とマージ ----
+
+// バックアップ用：画像の本体も含めた全データ。
 function serializeAppState(input) {
   if (input === state) compactStoredCardImages();
   return {
@@ -2820,34 +2912,129 @@ function serializeAppState(input) {
   };
 }
 
-function applySyncedState(nextState) {
+// クラウド用：画像の本体は含めない（画像は別テーブルで同期する）。
+function serializeCloudState(input) {
+  if (input === state) compactStoredCardImages();
+  return {
+    schemaVersion: 1,
+    exportedAt: new Date().toISOString(),
+    cards: Array.isArray(input?.cards) ? input.cards : [],
+    reviews: Array.isArray(input?.reviews) ? input.reviews : [],
+    editHistory: Array.isArray(input?.editHistory) ? input.editHistory : [],
+    deletedGenerated: Array.isArray(input?.deletedGenerated) ? input.deletedGenerated : [],
+    assets: {},
+    settings: {
+      ...createDefaultState().settings,
+      ...(input?.settings || {}),
+      decks: normalizeDeckList(input?.settings?.decks || []),
+      blockedTerms: normalizeTags(input?.settings?.blockedTerms || [])
+    }
+  };
+}
+
+// クラウドのデータとマージする。画像はこの端末のものをそのまま使う（画像は別に同期する）。
+function mergeCloudStates(localState, remoteState) {
+  const merged = mergeAppStates(localState, { ...remoteState, assets: {} });
+  merged.assets = localState.assets || {};
+  return merged;
+}
+
+// データの「指紋」。前回の同期から変わったかを、本体を送らずに判断するために使う。
+// カードは id・更新日時・状態・デッキ・期限・本文の長さ・タグ、履歴は id の集まり、設定は内容全体から作る。
+function getCloudFingerprint(serialized) {
+  const cards = Array.isArray(serialized?.cards) ? serialized.cards : [];
+  let cardSum = 0;
+  let cardXor = 0;
+  cards.forEach((card) => {
+    const hash = hashString(
+      [
+        card?.id,
+        card?.updatedAt,
+        card?.status,
+        card?.deck,
+        card?.dueAt,
+        String(card?.front ?? "").length,
+        String(card?.back ?? "").length,
+        Array.isArray(card?.tags) ? card.tags.join("|") : ""
+      ].join("\u0001")
+    );
+    cardSum = (cardSum + hash) % 4294967296;
+    cardXor = (cardXor ^ hash) >>> 0;
+  });
+  const listPart = (items) => {
+    const list = Array.isArray(items) ? items : [];
+    let sum = 0;
+    list.forEach((item) => {
+      sum = (sum + hashString(String(item?.id ?? ""))) % 4294967296;
+    });
+    return `${list.length}.${sum}`;
+  };
+  return [
+    "v1",
+    cards.length,
+    cardSum,
+    cardXor,
+    listPart(serialized?.reviews),
+    listPart(serialized?.editHistory),
+    listPart(serialized?.deletedGenerated),
+    hashString(stableStringify(serialized?.settings || {}))
+  ].join(":");
+}
+
+function hashString(value) {
+  let hash = 0x811c9dc5;
+  const text = String(value);
+  for (let index = 0; index < text.length; index += 1) {
+    hash ^= text.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash >>> 0;
+}
+
+// キーの順番に左右されない JSON 文字列（指紋用）。
+function stableStringify(value) {
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(",")}]`;
+  if (value && typeof value === "object") {
+    return `{${Object.keys(value)
+      .filter((key) => value[key] !== undefined)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${stableStringify(value[key])}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value ?? null);
+}
+
+function applySyncedState(nextState, { persistAssets = true } = {}) {
   suppressCloudAutoSync = true;
   const previousStudyCardId = currentStudyCardId;
   const previousAnswerVisible = answerVisible;
-  state = normalizeLoadedState({
-    ...createDefaultState(),
-    ...nextState,
-    settings: {
-      ...createDefaultState().settings,
-      ...(nextState.settings || {})
+  try {
+    state = normalizeLoadedState({
+      ...createDefaultState(),
+      ...nextState,
+      settings: {
+        ...createDefaultState().settings,
+        ...(nextState.settings || {})
+      }
+    });
+    compactStoredCardImages();
+    if (persistAssets) saveAssetsToIndexedDb(state.assets).catch(() => {});
+    // 学習中のカードが同期後も残っていれば、表示中の答えを維持する。
+    // これがないとバックグラウンド同期のたびに答えが閉じてしまう。
+    const survivingCard = previousStudyCardId
+      ? state.cards.find((card) => card.id === previousStudyCardId && card.status === "active")
+      : null;
+    if (survivingCard) {
+      currentStudyCardId = survivingCard.id;
+      answerVisible = previousAnswerVisible;
+    } else {
+      currentStudyCardId = null;
+      answerVisible = false;
     }
-  });
-  compactStoredCardImages();
-  saveAssetsToIndexedDb(state.assets).catch(() => {});
-  // 学習中のカードが同期後も残っていれば、表示中の答えを維持する。
-  // これがないとバックグラウンド同期のたびに答えが閉じてしまう。
-  const survivingCard = previousStudyCardId
-    ? state.cards.find((card) => card.id === previousStudyCardId && card.status === "active")
-    : null;
-  if (survivingCard) {
-    currentStudyCardId = survivingCard.id;
-    answerVisible = previousAnswerVisible;
-  } else {
-    currentStudyCardId = null;
-    answerVisible = false;
+    saveState();
+  } finally {
+    suppressCloudAutoSync = false;
   }
-  saveState();
-  suppressCloudAutoSync = false;
 }
 
 function getCloudSerializableAssets(value) {
@@ -2875,17 +3062,22 @@ function mergeAppStates(localState, remoteState) {
     editHistory: mergeById(local.editHistory, remote.editHistory, "at"),
     deletedGenerated: mergeById(local.deletedGenerated, remote.deletedGenerated, "at"),
     assets: mergeAssets(local.assets, remote.assets),
-    settings: mergeSettings(local.settings, remote.settings),
+    settings: mergeSettings(local.settings, remoteState?.settings),
     exportedAt: new Date().toISOString()
   };
 }
 
+// クラウド側を土台にし、この端末の方がはっきり新しいときだけ置き換える。
+// 同時刻ならクラウド側を採用するので、どの端末で計算しても同じ結果になり、書き込みが往復しない。
 function mergeById(localItems, remoteItems, dateKey) {
   const merged = new Map();
-  [...remoteItems, ...localItems].forEach((item) => {
+  remoteItems.forEach((item) => {
+    if (item?.id) merged.set(item.id, item);
+  });
+  localItems.forEach((item) => {
     if (!item?.id) return;
     const existing = merged.get(item.id);
-    if (!existing || getItemTime(item, dateKey) >= getItemTime(existing, dateKey)) {
+    if (!existing || getItemTime(item, dateKey) > getItemTime(existing, dateKey)) {
       merged.set(item.id, item);
     }
   });
@@ -2908,21 +3100,51 @@ function getItemTime(item, preferredKey) {
   return new Date(item[preferredKey] || item.updatedAt || item.createdAt || item.at || item.reviewedAt || 0).getTime();
 }
 
+// 設定のマージ。
+// ・プリセットとシャッフル：変更日時の新しい方（同時刻・記録なしはクラウド側）。
+// ・デッキ：両方の一覧を合わせ、追加・削除の記録は項目ごとに新しい方を採用。削除の反映は normalizeLoadedState。
+// ・除外語：両方を合わせる。
 function mergeSettings(localSettings, remoteSettings) {
   const defaults = createDefaultState().settings;
+  const local = { ...defaults, ...(localSettings || {}) };
+  const remote = { ...defaults, ...(remoteSettings || {}) };
+  const localStamps = normalizeFieldStamps(local.fieldUpdatedAt);
+  const remoteStamps = normalizeFieldStamps(remote.fieldUpdatedAt);
+  const localIsNewer = (field) => getStampTime(localStamps[field]) > getStampTime(remoteStamps[field]);
+  const fieldUpdatedAt = {};
+  SYNCED_SETTING_FIELDS.forEach((field) => {
+    const stamp = localIsNewer(field) ? localStamps[field] : remoteStamps[field];
+    if (stamp) fieldUpdatedAt[field] = stamp;
+  });
+  const presetSource = localIsNewer("presets") ? local : remote;
+  const shuffleSource = localIsNewer("shuffle") ? local : remote;
   return {
-    ...defaults,
-    ...remoteSettings,
-    ...localSettings,
+    ...local,
+    ...remote,
+    presets: Array.isArray(presetSource.presets) ? presetSource.presets.map((preset) => ({ ...preset })) : [],
+    presetsVersion: presetSource.presetsVersion,
+    shuffle: Boolean(shuffleSource.shuffle),
+    fieldUpdatedAt,
+    deckLog: mergeDeckLogs(local.deckLog, remote.deckLog),
     decks: normalizeDeckList([...(remoteSettings?.decks || []), ...(localSettings?.decks || [])]),
     blockedTerms: normalizeTags([...(remoteSettings?.blockedTerms || []), ...(localSettings?.blockedTerms || [])])
   };
 }
 
+function mergeDeckLogs(localLog, remoteLog) {
+  const merged = normalizeDeckLog(remoteLog);
+  Object.entries(normalizeDeckLog(localLog)).forEach(([key, entry]) => {
+    if (!merged[key] || getStampTime(entry.at) > getStampTime(merged[key].at)) merged[key] = entry;
+  });
+  return merged;
+}
+
+// デッキ名の一覧を整える（空・重複を除く）。
+// 以前は既定のデッキを毎回足していたため、削除しても復活していた。既定のデッキは新規の端末にだけ入る。
 function normalizeDeckList(values) {
   const seen = new Set();
   const decks = [];
-  values.concat(DEFAULT_DECKS).forEach((value) => {
+  (Array.isArray(values) ? values : []).forEach((value) => {
     const deck = normalizeDeckName(value);
     const key = deckKey(deck);
     if (!deck || seen.has(key)) return;
