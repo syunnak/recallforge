@@ -1,8 +1,8 @@
+// Supabase の接続先。
+// 公開キー（publishable key）は、公開して使う前提の鍵です。ここにあっても問題ありません。
+// データは「同期キー」を知っている端末しか読み書きできません（supabase-setup.sql を参照）。
+// 同期キー・メールアドレス・パスワードは、このファイルに書かないでください（リポジトリは公開されています）。
 window.RECALLFORGE_SUPABASE = {
   url: "https://akacimuwntjohnydymbv.supabase.co",
-  anonKey: "sb_publishable_Fd6YAwO6WnOt6uJ4_3nOYQ_4Q8BU1LD",
-  defaultEmail: "syunnak1301@gmail.com",
-  // ログイン不要の自動同期用の固定キー。この値を知っている端末だけが、
-  // 同じカード置き場（recallforge_space テーブルの1行）を共有する。
-  spaceId: "dcabceb5-2f7e-4770-b9c0-78310372f5ba"
+  anonKey: "sb_publishable_Fd6YAwO6WnOt6uJ4_3nOYQ_4Q8BU1LD"
 };
