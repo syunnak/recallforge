@@ -22,8 +22,16 @@ const CLOUD_MAX_CONFLICT_RETRIES = 3;
 const CLOUD_ASSET_UPLOAD_BATCH_CHARS = 1500000;
 const CLOUD_ASSET_UPLOAD_BATCH_COUNT = 20;
 const CLOUD_ASSET_FETCH_BATCH = 8;
-const CARD_IMAGE_MAX_EDGE = 1000;
-const CARD_IMAGE_QUALITY = 0.72;
+// v41〜: 解説画像の保存設定。
+// v40までは長辺1000px・JPEG品質0.72に必ず作り直していたため、文字のスクリーンショットがにじんでいた。
+// いまは、十分小さい画像は元のデータのまま保存し、大きすぎる画像だけを高品質に縮小する。
+// カードの表示幅は広くても約800px（Retinaで約1600px）なので、長辺2000pxあれば画質は落ちない。
+// クラウドの容量（無料枠）と端末のメモリを使いすぎないよう、1枚あたりはおおむね1MB前後に収める。
+const CARD_IMAGE_MAX_EDGE = 2000;
+const CARD_IMAGE_KEEP_ORIGINAL_MAX_BYTES = 1000000; // これ以下で長辺が上限以内なら、元のまま保存
+const CARD_IMAGE_PNG_MAX_BYTES = 1000000; // 縮小後のPNGがこれ以下なら、文字がくっきりするPNGで保存
+const CARD_IMAGE_MAX_BYTES = 1500000; // JPEGでもこれを超えるときは、さらに小さくし直す
+const CARD_IMAGE_QUALITY = 0.9;
 const ASSET_DB_NAME = "recallforge-assets-v1";
 const ASSET_DB_STORE = "images";
 const CARD_IMAGE_ADD_BUTTON_TEXT = "解説に画像を追加";
@@ -1460,31 +1468,51 @@ function mimeToExtension(type) {
   return "jpg";
 }
 
-function imageFileToCardDataUrl(file) {
+// 解説に入れる画像を、保存用のデータURLにする（v41〜）。
+// 1. 長辺が上限以内で容量も小さい画像は、作り直さずに元のデータのまま保存する（画質が一切落ちない）。
+// 2. 大きすぎる画像だけ、段階的に高品質で縮小する。スクリーンショットなどはPNG（文字がくっきり）、
+//    写真やPNGだと重すぎるものはJPEG（品質0.92）にする。
+async function imageFileToCardDataUrl(file) {
+  const image = await loadImageFromFile(file);
+  const sourceWidth = image.naturalWidth || image.width;
+  const sourceHeight = image.naturalHeight || image.height;
+  if (!sourceWidth || !sourceHeight) throw new Error("画像を読み込めませんでした。");
+  const sourceEdge = Math.max(sourceWidth, sourceHeight);
+
+  if (sourceEdge <= CARD_IMAGE_MAX_EDGE && file.size <= CARD_IMAGE_KEEP_ORIGINAL_MAX_BYTES) {
+    const original = await readFileAsDataUrl(file).catch(() => "");
+    if (isSupportedImageDataUrl(original)) return original;
+  }
+
+  const preferPng = !isLikelyPhotoImageFile(file);
+  let maxEdge = Math.min(CARD_IMAGE_MAX_EDGE, sourceEdge);
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    const scale = maxEdge / sourceEdge;
+    const width = Math.max(1, Math.round(sourceWidth * scale));
+    const height = Math.max(1, Math.round(sourceHeight * scale));
+    const canvas = drawImageHighQuality(image, width, height);
+    try {
+      if (preferPng) {
+        const png = canvas.toDataURL("image/png");
+        if (isSupportedImageDataUrl(png) && getDataUrlApproxByteSize(png) <= CARD_IMAGE_PNG_MAX_BYTES) return png;
+      }
+      const jpeg = canvasToJpegDataUrl(canvas);
+      if (getDataUrlApproxByteSize(jpeg) <= CARD_IMAGE_MAX_BYTES) return jpeg;
+    } finally {
+      releaseCanvas(canvas);
+    }
+    maxEdge = Math.max(1, Math.round(maxEdge * 0.8));
+  }
+  throw new Error("画像が大きすぎます。範囲をしぼって撮り直してください。");
+}
+
+function loadImageFromFile(file) {
   return new Promise((resolve, reject) => {
     const image = new Image();
     const objectUrl = URL.createObjectURL(file);
     image.onload = () => {
-      try {
-        const sourceWidth = image.naturalWidth || image.width;
-        const sourceHeight = image.naturalHeight || image.height;
-        const scale = Math.min(1, CARD_IMAGE_MAX_EDGE / Math.max(sourceWidth, sourceHeight));
-        const width = Math.max(1, Math.round(sourceWidth * scale));
-        const height = Math.max(1, Math.round(sourceHeight * scale));
-        const canvas = document.createElement("canvas");
-        canvas.width = width;
-        canvas.height = height;
-        const context = canvas.getContext("2d");
-        if (!context) throw new Error("画像を処理できませんでした。");
-        context.fillStyle = "#ffffff";
-        context.fillRect(0, 0, width, height);
-        context.drawImage(image, 0, 0, width, height);
-        resolve(canvas.toDataURL("image/jpeg", CARD_IMAGE_QUALITY));
-      } catch (error) {
-        reject(error);
-      } finally {
-        URL.revokeObjectURL(objectUrl);
-      }
+      URL.revokeObjectURL(objectUrl);
+      resolve(image);
     };
     image.onerror = () => {
       URL.revokeObjectURL(objectUrl);
@@ -1492,6 +1520,75 @@ function imageFileToCardDataUrl(file) {
     };
     image.src = objectUrl;
   });
+}
+
+function readFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(reader.error || new Error("画像を読み込めませんでした。"));
+    reader.readAsDataURL(file);
+  });
+}
+
+// 写真（JPEG・HEIC）はJPEGで、それ以外（スクリーンショットや図）はまずPNGで保存を試す。
+function isLikelyPhotoImageFile(file) {
+  const type = String(file?.type || "").toLowerCase();
+  if (type) return /^image\/(?:jpe?g|heic|heif)$/.test(type);
+  return /\.(jpe?g|heic|heif)$/i.test(file?.name || "");
+}
+
+// 一度に大きく縮めると文字がギザギザ・ボヤボヤになるので、半分ずつ段階的に縮める。
+function drawImageHighQuality(image, width, height) {
+  let source = image;
+  let sourceWidth = image.naturalWidth || image.width;
+  let sourceHeight = image.naturalHeight || image.height;
+  while (sourceWidth / 2 >= width && sourceHeight / 2 >= height) {
+    const stepWidth = Math.max(width, Math.round(sourceWidth / 2));
+    const stepHeight = Math.max(height, Math.round(sourceHeight / 2));
+    const step = createSmoothCanvas(stepWidth, stepHeight);
+    step.getContext("2d").drawImage(source, 0, 0, stepWidth, stepHeight);
+    if (source !== image) releaseCanvas(source);
+    source = step;
+    sourceWidth = stepWidth;
+    sourceHeight = stepHeight;
+  }
+  const canvas = createSmoothCanvas(width, height);
+  canvas.getContext("2d").drawImage(source, 0, 0, width, height);
+  if (source !== image) releaseCanvas(source);
+  return canvas;
+}
+
+function createSmoothCanvas(width, height) {
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const context = canvas.getContext("2d");
+  if (!context) throw new Error("画像を処理できませんでした。");
+  context.imageSmoothingEnabled = true;
+  context.imageSmoothingQuality = "high";
+  return canvas;
+}
+
+// JPEGは透明を表せないので、白い背景にのせてから書き出す。
+function canvasToJpegDataUrl(canvas) {
+  const flat = createSmoothCanvas(canvas.width, canvas.height);
+  const context = flat.getContext("2d");
+  context.fillStyle = "#ffffff";
+  context.fillRect(0, 0, flat.width, flat.height);
+  context.drawImage(canvas, 0, 0);
+  try {
+    return flat.toDataURL("image/jpeg", CARD_IMAGE_QUALITY);
+  } finally {
+    releaseCanvas(flat);
+  }
+}
+
+// iPhoneのSafariはキャンバスのメモリ上限が小さいので、使い終わったらすぐ手放す。
+function releaseCanvas(canvas) {
+  if (!canvas || typeof canvas.getContext !== "function") return;
+  canvas.width = 0;
+  canvas.height = 0;
 }
 
 function insertTextAtCursor(textarea, text) {
