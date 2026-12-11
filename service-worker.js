@@ -1,11 +1,11 @@
-const CACHE_NAME = "recallforge-static-v39";
+const CACHE_NAME = "recallforge-static-v40";
 const ASSETS = [
   "./",
   "./index.html",
   "./cloud-config.js",
   "./vendor/supabase.min.js",
-  "./styles.css?v=39",
-  "./main.js?v=39",
+  "./styles.css?v=40",
+  "./main.js?v=40",
   "./manifest.webmanifest",
   "./icon.svg"
 ];
