@@ -25,11 +25,13 @@ const CLOUD_ASSET_FETCH_BATCH = 8;
 // v41〜: 解説画像の保存設定。
 // v40までは長辺1000px・JPEG品質0.72に必ず作り直していたため、文字のスクリーンショットがにじんでいた。
 // いまは、十分小さい画像は元のデータのまま保存し、大きすぎる画像だけを高品質に縮小する。
-const CARD_IMAGE_MAX_EDGE = 2560; // 高精細な画面で全幅表示しても、ぼやけない大きさ
-const CARD_IMAGE_KEEP_ORIGINAL_MAX_BYTES = 2500000; // これ以下で長辺が上限以内なら、元のまま保存
-const CARD_IMAGE_PNG_MAX_BYTES = 2500000; // 縮小後のPNGがこれ以下なら、文字がくっきりするPNGで保存
-const CARD_IMAGE_MAX_BYTES = 4000000; // クラウド側の上限（データURLで800万文字≒約6MB）より十分小さく
-const CARD_IMAGE_QUALITY = 0.92;
+// カードの表示幅は広くても約800px（Retinaで約1600px）なので、長辺2000pxあれば画質は落ちない。
+// クラウドの容量（無料枠）と端末のメモリを使いすぎないよう、1枚あたりはおおむね1MB前後に収める。
+const CARD_IMAGE_MAX_EDGE = 2000;
+const CARD_IMAGE_KEEP_ORIGINAL_MAX_BYTES = 1000000; // これ以下で長辺が上限以内なら、元のまま保存
+const CARD_IMAGE_PNG_MAX_BYTES = 1000000; // 縮小後のPNGがこれ以下なら、文字がくっきりするPNGで保存
+const CARD_IMAGE_MAX_BYTES = 1500000; // JPEGでもこれを超えるときは、さらに小さくし直す
+const CARD_IMAGE_QUALITY = 0.9;
 const ASSET_DB_NAME = "recallforge-assets-v1";
 const ASSET_DB_STORE = "images";
 const CARD_IMAGE_ADD_BUTTON_TEXT = "解説に画像を追加";
