@@ -19,8 +19,6 @@ const CLOUD_LOCAL_SYNC_DELAY_MS = 3000;
 const CLOUD_AUTO_PULL_INTERVAL_MS = 30000;
 const CLOUD_RESUME_SYNC_THROTTLE_MS = 8000;
 const CLOUD_MAX_CONFLICT_RETRIES = 3;
-const CLOUD_ASSET_UPLOAD_BATCH_CHARS = 1500000;
-const CLOUD_ASSET_UPLOAD_BATCH_COUNT = 20;
 const CLOUD_ASSET_FETCH_BATCH = 8;
 // v41〜: 解説画像の保存設定。
 // v40までは長辺1000px・JPEG品質0.72に必ず作り直していたため、文字のスクリーンショットがにじんでいた。
@@ -32,6 +30,13 @@ const CARD_IMAGE_KEEP_ORIGINAL_MAX_BYTES = 1000000; // これ以下で長辺が�
 const CARD_IMAGE_PNG_MAX_BYTES = 1000000; // 縮小後のPNGがこれ以下なら、文字がくっきりするPNGで保存
 const CARD_IMAGE_MAX_BYTES = 1500000; // JPEGでもこれを超えるときは、さらに小さくし直す
 const CARD_IMAGE_QUALITY = 0.9;
+// v42〜: 画像の本体はクラウドの画像置き場（Supabase Storage）に置き、答えを開いたときだけ読み込む。
+// 端末では画像用の保存箱（IndexedDB）に残し、メモリには最近表示したものだけを置く。
+const CLOUD_IMAGE_FUNCTION = "recallforge-images";
+const CLOUD_IMAGE_URL_BATCH = 40;
+const IMAGE_MEMORY_CACHE_LIMIT = 40;
+const IMAGE_PREFETCH_WINDOW_MS = 36 * 60 * 60 * 1000; // この先36時間に復習するカードの画像は、同期のときに先に取っておく
+const IMAGE_PREFETCH_MAX_PER_SYNC = 30;
 const ASSET_DB_NAME = "recallforge-assets-v1";
 const ASSET_DB_STORE = "images";
 const CARD_IMAGE_ADD_BUTTON_TEXT = "解説に画像を追加";
@@ -88,6 +93,8 @@ let cloudKnownAssetIds = null;
 let cloudAssetCheckDone = false;
 let assetDbPromise = null;
 let assetStorageReady = false;
+const imageMemoryCache = new Map(); // 画像id → データURL（最近表示したものだけ）
+const imageLoadPromises = new Map(); // 読み込み中の画像（同じ画像を二重に取りに行かない）
 
 const els = {};
 
@@ -632,6 +639,8 @@ function renderStudy() {
       <div class="answer-text">${answer}</div>
     </div>
   `;
+  // 画像は答えを開いたときだけ読み込む（v42〜）。
+  if (answerVisible) hydrateCardImages(els.studyCard);
   document.getElementById("showAnswerButton").addEventListener("click", () => {
     answerVisible = !answerVisible;
     renderStudy();
@@ -1325,6 +1334,7 @@ function createCardImageReference(dataUrl) {
     byteSize: getDataUrlApproxByteSize(dataUrl)
   };
   state.assets[id] = asset;
+  rememberImageDataUrl(id, dataUrl);
   queueAssetSave(asset);
   return `recallforge-image:${id}`;
 }
@@ -1345,6 +1355,7 @@ function updateCardBackPreview() {
     return;
   }
   els.cardBackPreview.innerHTML = renderRichText(value);
+  hydrateCardImages(els.cardBackPreview);
   els.cardBackPreviewPanel.hidden = false;
 }
 
@@ -1601,11 +1612,16 @@ function insertTextAtCursor(textarea, text) {
   textarea.dispatchEvent(new Event("input", { bubbles: true }));
 }
 
-function exportCards() {
-  const exportCards = getActiveCards().map((card) => ({
-    ...card,
-    back: inlineStoredImageReferences(card.back)
-  }));
+async function exportCards() {
+  const exportCards = [];
+  try {
+    for (const card of getActiveCards()) {
+      exportCards.push({ ...card, back: await inlineStoredImageReferences(card.back) });
+    }
+  } catch (error) {
+    showMessage("書き出しできませんでした", error?.message || "もう一度お試しください。");
+    return;
+  }
   const payload = JSON.stringify(exportCards, null, 2);
   const blob = new Blob([payload], { type: "application/json" });
   const url = URL.createObjectURL(blob);
@@ -1616,29 +1632,48 @@ function exportCards() {
   URL.revokeObjectURL(url);
 }
 
-function inlineStoredImageReferences(value) {
-  return String(value || "").replace(
-    /!\[([^\]\n]{0,80})]\(recallforge-image:([A-Za-z0-9_-]+)\)/g,
-    (match, alt, id) => {
-      const dataUrl = resolveImageSource(`recallforge-image:${id}`);
-      return dataUrl ? `![${alt || "解説画像"}](${dataUrl})` : match;
-    }
-  );
+async function inlineStoredImageReferences(value) {
+  const text = String(value || "");
+  const pattern = /!\[([^\]\n]{0,80})]\(recallforge-image:([A-Za-z0-9_-]+)\)/g;
+  const dataUrls = new Map();
+  for (const match of text.matchAll(pattern)) {
+    if (!dataUrls.has(match[2])) dataUrls.set(match[2], await readImageDataUrlForTransfer(match[2]));
+  }
+  return text.replace(pattern, (match, alt, id) => {
+    const dataUrl = dataUrls.get(id);
+    return dataUrl ? `![${alt || "解説画像"}](${dataUrl})` : match;
+  });
 }
 
 // 全データ（カード・学習履歴・修正履歴・画像・設定）を1つにまとめたバックアップを作る。
-function buildBackupPayload() {
+// v42〜: 画像はメモリにないことが多いので、端末の保存箱（なければクラウド）から集めて入れる。
+async function buildBackupPayload() {
+  const backupState = serializeAppState(state);
+  const assets = {};
+  for (const id of getReferencedImageIds(state.cards)) {
+    const dataUrl = await readImageDataUrlForTransfer(id);
+    if (!isSupportedImageDataUrl(dataUrl)) continue;
+    const meta = state.assets?.[id] || {};
+    assets[id] = {
+      id,
+      dataUrl,
+      createdAt: normalizeText(meta.createdAt) || new Date().toISOString(),
+      mimeType: getDataUrlMimeType(dataUrl),
+      byteSize: getDataUrlApproxByteSize(dataUrl)
+    };
+  }
+  backupState.assets = assets;
   return {
     app: "RecallForge",
     recallforgeBackup: true,
     backupVersion: 1,
     exportedAt: new Date().toISOString(),
-    state: serializeAppState(state)
+    state: backupState
   };
 }
 
-function downloadFullBackup() {
-  const payload = JSON.stringify(buildBackupPayload(), null, 2);
+async function downloadFullBackup() {
+  const payload = JSON.stringify(await buildBackupPayload(), null, 2);
   const blob = new Blob([payload], { type: "application/json" });
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
@@ -1657,8 +1692,12 @@ function runDailyAutoBackup() {
     if (!isLikelyDesktopBrowser()) return;
     const last = Number(localStorage.getItem(BACKUP_LAST_AUTO_KEY) || 0);
     if (Number.isFinite(last) && Date.now() - last < BACKUP_INTERVAL_MS) return;
-    downloadFullBackup();
+    // 画像を集めている間に二重に走らないよう、先に記録しておく。
     localStorage.setItem(BACKUP_LAST_AUTO_KEY, String(Date.now()));
+    downloadFullBackup().catch((error) => {
+      console.warn("RecallForge auto backup failed", error);
+      localStorage.removeItem(BACKUP_LAST_AUTO_KEY);
+    });
   } catch {
     // 自動バックアップに失敗しても、アプリ本体の動作は妨げない。
   }
@@ -1813,6 +1852,14 @@ function renderRichText(value) {
   while (match) {
     html += renderTextBlock(text.slice(cursor, match.index), references);
     const alt = escapeAttribute(match[1] || "解説画像");
+    const storedImageId = match[2].startsWith("recallforge-image:") ? match[2].slice("recallforge-image:".length) : "";
+    if (storedImageId && !resolveImageSource(match[2])) {
+      // まだメモリにない画像は、枠だけ出しておき、hydrateCardImages で端末の保存箱かクラウドから読み込む。
+      html += `<figure class="answer-image-frame"><img class="answer-image is-loading" data-image-id="${escapeAttribute(storedImageId)}" alt="${alt}" /></figure>`;
+      cursor = pattern.lastIndex;
+      match = pattern.exec(text);
+      continue;
+    }
     const src = resolveImageSource(match[2]);
     if (!src) {
       html += escapeHtml(match[0]);
@@ -1835,9 +1882,7 @@ function resolveImageSource(value) {
   if (source.startsWith("data:image/")) return isSupportedImageDataUrl(source) ? source : "";
   if (source.startsWith("recallforge-image:")) {
     const id = source.replace(/^recallforge-image:/, "");
-    const asset = state.assets?.[id];
-    const dataUrl = typeof asset === "string" ? asset : asset?.dataUrl;
-    return isSupportedImageDataUrl(dataUrl) ? dataUrl : "";
+    return getCachedImageDataUrl(id) || getInlineAssetDataUrl(id);
   }
   return normalizeReferenceUrl(source);
 }
@@ -2452,32 +2497,124 @@ function queueAssetSave(asset) {
   });
 }
 
-async function hydrateAssetsFromIndexedDb() {
-  const entries = Object.entries(normalizeAssets(state.assets));
-  if (entries.length === 0 || !window.indexedDB) return;
-  const db = await openAssetDb();
-  let changed = false;
-  for (const [id, asset] of entries) {
-    if (isSupportedImageDataUrl(asset.dataUrl)) continue;
-    const stored = await runAssetDbTransaction(db, "readonly", (store) => store.get(asset.id || id));
-    if (isSupportedImageDataUrl(stored?.dataUrl)) {
-      state.assets[id] = {
-        ...asset,
-        dataUrl: stored.dataUrl,
-        mimeType: stored.mimeType || asset.mimeType,
-        byteSize: stored.byteSize || asset.byteSize
-      };
-      changed = true;
-    }
+// ---- 画像の読み込み（v42〜：使うときだけ読む） ----
+// 起動時に全部の画像をメモリへ読み込むのをやめた（画像が増えるとiPhoneでアプリが落ちるため）。
+// 表示するときに「メモリ → 端末の保存箱（IndexedDB）→ クラウド」の順で探す。
+
+function rememberImageDataUrl(id, dataUrl) {
+  if (!id || !isSupportedImageDataUrl(dataUrl)) return;
+  imageMemoryCache.delete(id);
+  imageMemoryCache.set(id, dataUrl);
+  while (imageMemoryCache.size > IMAGE_MEMORY_CACHE_LIMIT) {
+    imageMemoryCache.delete(imageMemoryCache.keys().next().value);
   }
-  if (changed) renderAll();
 }
 
-async function saveAssetsToIndexedDb(assets) {
-  const entries = Object.values(normalizeAssets(assets));
+function getCachedImageDataUrl(id) {
+  const dataUrl = imageMemoryCache.get(id);
+  if (!dataUrl) return "";
+  imageMemoryCache.delete(id);
+  imageMemoryCache.set(id, dataUrl);
+  return dataUrl;
+}
+
+// この端末で貼ったばかりの画像や、バックアップから戻した画像は state.assets に本体がある。
+function getInlineAssetDataUrl(id) {
+  const asset = state.assets?.[id];
+  const dataUrl = typeof asset === "string" ? asset : asset?.dataUrl;
+  return isSupportedImageDataUrl(dataUrl) ? dataUrl : "";
+}
+
+async function readAssetFromIndexedDb(id) {
+  if (!id || !window.indexedDB) return null;
+  const db = await openAssetDb();
+  return runAssetDbTransaction(db, "readonly", (store) => store.get(id));
+}
+
+async function hasAssetInIndexedDb(id) {
+  if (!id || !window.indexedDB) return false;
+  const db = await openAssetDb();
+  const count = await runAssetDbTransaction(db, "readonly", (store) => store.count(id));
+  return Number(count) > 0;
+}
+
+// 画面に出す画像を読み込む。見つからなければ "" を返す。
+function loadCardImageDataUrl(id) {
+  const ready = getCachedImageDataUrl(id) || getInlineAssetDataUrl(id);
+  if (ready) return Promise.resolve(ready);
+  if (imageLoadPromises.has(id)) return imageLoadPromises.get(id);
+  const promise = (async () => {
+    const stored = await readAssetFromIndexedDb(id).catch(() => null);
+    if (isSupportedImageDataUrl(stored?.dataUrl)) {
+      rememberImageDataUrl(id, stored.dataUrl);
+      return stored.dataUrl;
+    }
+    const downloaded = await downloadCloudImages([id], { remember: true });
+    return downloaded.get(id) || "";
+  })().finally(() => imageLoadPromises.delete(id));
+  imageLoadPromises.set(id, promise);
+  return promise;
+}
+
+// 書き出し・バックアップ用。メモリにはためない（たくさんの画像を一度に扱うため）。
+async function readImageDataUrlForTransfer(id, { allowCloud = true } = {}) {
+  const ready = imageMemoryCache.get(id) || getInlineAssetDataUrl(id);
+  if (ready) return ready;
+  const stored = await readAssetFromIndexedDb(id).catch(() => null);
+  if (isSupportedImageDataUrl(stored?.dataUrl)) return stored.dataUrl;
+  if (!allowCloud) return "";
+  const downloaded = await downloadCloudImages([id], { remember: false }).catch(() => new Map());
+  return downloaded.get(id) || "";
+}
+
+// 枠だけ出した画像（data-image-id）を読み込んで表示する。
+function hydrateCardImages(root) {
+  if (!root) return;
+  root.querySelectorAll("img.answer-image[data-image-id]:not([src])").forEach((img) => {
+    const id = img.dataset.imageId;
+    loadCardImageDataUrl(id)
+      .then((dataUrl) => {
+        if (!img.isConnected) return;
+        if (!dataUrl) {
+          showCardImageUnavailable(img);
+          return;
+        }
+        img.src = dataUrl;
+        img.classList.remove("is-loading");
+      })
+      .catch(() => {
+        if (img.isConnected) showCardImageUnavailable(img);
+      });
+  });
+}
+
+function showCardImageUnavailable(img) {
+  const note = document.createElement("p");
+  note.className = "answer-image-missing";
+  note.textContent =
+    navigator.onLine === false
+      ? "この画像はまだこの端末にありません。電波のある場所で開くと表示されます。"
+      : hasSyncKey()
+        ? "画像を読み込めませんでした。少し待ってから、答えを開き直してください。"
+        : "この画像はこの端末にありません。同期キーを入れると、ほかの端末で貼った画像も表示されます。";
+  img.closest(".answer-image-frame")?.replaceWith(note);
+}
+
+// state.assets に入っている画像の本体を、保存箱に移したあとでメモリから外す。
+async function moveInlineAssetsToIndexedDb() {
+  const entries = Object.values(normalizeAssets(state.assets)).filter((asset) => isSupportedImageDataUrl(asset.dataUrl));
   if (entries.length === 0 || !window.indexedDB) return;
   for (const asset of entries) {
-    if (isSupportedImageDataUrl(asset.dataUrl)) await saveAssetToIndexedDb(asset);
+    await saveAssetToIndexedDb(asset);
+    const current = state.assets?.[asset.id];
+    if (current && typeof current === "object" && current.dataUrl === asset.dataUrl) {
+      state.assets[asset.id] = {
+        id: asset.id,
+        createdAt: asset.createdAt,
+        mimeType: asset.mimeType || getDataUrlMimeType(asset.dataUrl),
+        byteSize: asset.byteSize || getDataUrlApproxByteSize(asset.dataUrl)
+      };
+    }
   }
 }
 
@@ -2502,12 +2639,11 @@ async function initImageAssetStorage() {
     compactStoredCardImages();
     pruneUnusedAssets();
     try {
-      await saveAssetsToIndexedDb(state.assets);
+      await moveInlineAssetsToIndexedDb();
     } catch (error) {
       saveState();
-      await saveAssetsToIndexedDb(state.assets);
+      await moveInlineAssetsToIndexedDb();
     }
-    await hydrateAssetsFromIndexedDb();
     assetStorageReady = true;
     saveState();
   } catch (error) {
@@ -2517,9 +2653,9 @@ async function initImageAssetStorage() {
   }
 }
 
+// v42〜: 画像は使うときに保存箱から読むので、同期の前にまとめて読み込む必要はない。
 async function ensureImageAssetStorageReady() {
-  if (assetStorageReady) return;
-  await hydrateAssetsFromIndexedDb().catch(() => {});
+  return assetStorageReady;
 }
 
 function createDeckFromForm(event) {
@@ -2983,6 +3119,7 @@ async function runCloudSync({ silent = true, force = false } = {}) {
     renderCloudStatus();
     return false;
   }
+  let imageSyncError = null;
   try {
     clearCloudError();
     const client = requireCloudClient();
@@ -2998,10 +3135,11 @@ async function runCloudSync({ silent = true, force = false } = {}) {
       if (!force && !remoteChanged && !localChanged) {
         // どちらも変わっていない。画像の確認だけ、起動後に1回行う。
         if (!cloudAssetCheckDone) {
-          await syncCloudAssets(client, key, { upload: true, download: true });
-          cloudAssetCheckDone = true;
+          imageSyncError = await syncCloudAssetsSafely({ upload: true, download: true });
+          cloudAssetCheckDone = !imageSyncError;
         }
         markCloudChecked();
+        if (imageSyncError) showCloudError(getFriendlyCloudErrorMessage(imageSyncError));
         return true;
       }
 
@@ -3025,7 +3163,9 @@ async function runCloudSync({ silent = true, force = false } = {}) {
       const cloudFingerprint = remoteState ? getCloudFingerprint(serializeCloudState(remoteState)) : lastFingerprint;
       if (payloadFingerprint !== cloudFingerprint) {
         // 画像は先に送る（ほかの端末がカードを受け取ったとき、画像も取れるように）。
-        await syncCloudAssets(client, key, { upload: true });
+        // v42〜: 画像を送れなくても、カードの同期は止めない（画像は次の同期で送り直す）。
+        imageSyncError = await syncCloudAssetsSafely({ upload: true });
+        if (imageSyncError) cloudAssetCheckDone = false; // 次の同期で送り直す
         // 端末側の安全弁：カードの件数がクラウドより減る書き込みはしない。
         const remoteCount = Math.max(
           Number(head?.cardCount) || 0,
@@ -3054,11 +3194,13 @@ async function runCloudSync({ silent = true, force = false } = {}) {
 
       // 4. この端末にない画像を受け取る。
       if (remoteState || !cloudAssetCheckDone) {
-        await syncCloudAssets(client, key, { upload: !cloudAssetCheckDone, download: true });
-        cloudAssetCheckDone = true;
+        imageSyncError = (await syncCloudAssetsSafely({ upload: !cloudAssetCheckDone || Boolean(imageSyncError), download: true })) ||
+          null;
+        cloudAssetCheckDone = !imageSyncError;
       }
       markCloudChecked();
       renderAll();
+      if (imageSyncError) showCloudError(getFriendlyCloudErrorMessage(imageSyncError));
       if (!silent) showMessage("同期しました", "この端末とクラウドのデータを同期しました。");
       return true;
     }
@@ -3106,6 +3248,12 @@ function getFriendlyCloudErrorMessage(error) {
   if (message.includes("RF_CONFLICT")) {
     return "ほかの端末の保存と重なりました。少し待つと自動でやり直します。";
   }
+  if (message.includes("RF_IMAGE_HTTP_404")) {
+    return "Supabase側の画像置き場の準備がまだです（Edge Function「recallforge-images」がありません）。";
+  }
+  if (message.includes("RF_IMAGE_FAILED") || message.includes("RF_IMAGE_HTTP_")) {
+    return "画像の同期に失敗しました。少し待つと自動でやり直します。";
+  }
   if (message.includes("RF_BAD_STATE") || message.includes("RF_BAD_ASSETS")) {
     return "同期データの形が正しくありません。アプリを最新版に更新してから、もう一度お試しください。";
   }
@@ -3135,7 +3283,10 @@ function getCloudDeviceId() {
   return id;
 }
 
-// ---- 画像の同期（別テーブル。相手にない画像だけを送受信する） ----
+// ---- 画像の同期（v42〜：クラウドの画像置き場 Supabase Storage。相手にない画像だけを送受信する） ----
+// 画像の出し入れは Edge Function「recallforge-images」を通す（同期キーを照合する）。
+// v41までに貼った画像で、まだ画像置き場にないものは、v41までの表（recallforge_vault_assets）からも読む。
+// この端末の保存箱にある画像で、画像置き場にないものは、同期のときに画像置き場へ送る（移し替えを兼ねる）。
 
 function getReferencedImageIds(cards) {
   const ids = new Set();
@@ -3148,91 +3299,150 @@ function getReferencedImageIds(cards) {
   return ids;
 }
 
-async function getCloudKnownAssetIds(client, key) {
+async function callImageFunction(action, payload = {}) {
+  const config = getCloudConfig();
+  const key = getSyncKey();
+  if (!config.url || !config.anonKey) throw new Error("同期の準備ができていません。");
+  if (key.length < SYNC_KEY_MIN_LENGTH) throw new Error("RF_BAD_KEY");
+  const response = await fetch(`${String(config.url).replace(/\/+$/, "")}/functions/v1/${CLOUD_IMAGE_FUNCTION}`, {
+    method: "POST",
+    headers: { apikey: config.anonKey, "Content-Type": "application/json" },
+    body: JSON.stringify({ ...payload, action, key })
+  });
+  let data = null;
+  try {
+    data = await response.json();
+  } catch {
+    data = null;
+  }
+  if (!response.ok || data?.error) {
+    throw new Error(data?.error || `RF_IMAGE_HTTP_${response.status}`);
+  }
+  return data || {};
+}
+
+async function getCloudKnownAssetIds() {
   if (cloudKnownAssetIds) return cloudKnownAssetIds;
-  const ids = await callCloudRpc(client, "recallforge_asset_ids", { p_key: key });
-  cloudKnownAssetIds = new Set(Array.isArray(ids) ? ids : []);
+  const data = await callImageFunction("list");
+  cloudKnownAssetIds = new Set(Array.isArray(data.ids) ? data.ids : []);
   return cloudKnownAssetIds;
+}
+
+// 画像の同期で起きた失敗を返す（なければ null）。カードの同期は続ける。
+async function syncCloudAssetsSafely(options) {
+  try {
+    await syncCloudAssets(null, getSyncKey(), options);
+    return null;
+  } catch (error) {
+    console.warn("RecallForge image sync failed", error);
+    return error;
+  }
 }
 
 async function syncCloudAssets(client, key, { upload = false, download = false } = {}) {
   await ensureImageAssetStorageReady();
-  if (upload) await uploadMissingCloudAssets(client, key);
-  if (download) await downloadMissingCloudAssets(client, key);
+  // 受け取りを先にする：v41までの表から受け取った画像も、続く送信で画像置き場へ移せる。
+  if (download) await prefetchUpcomingCardImages().catch((error) => console.warn("RecallForge image prefetch failed", error));
+  if (upload) await uploadMissingCloudAssets();
 }
 
-async function uploadMissingCloudAssets(client, key) {
+async function uploadMissingCloudAssets() {
   const referenced = getReferencedImageIds(state.cards);
   if (referenced.size === 0) return;
-  const known = await getCloudKnownAssetIds(client, key);
-  const pending = [...referenced]
-    .map((id) => state.assets?.[id])
-    .filter((asset) => asset?.id && isSupportedImageDataUrl(asset.dataUrl) && !known.has(asset.id));
-  let batch = [];
-  let batchChars = 0;
-  const flush = async () => {
-    if (batch.length === 0) return;
-    await callCloudRpc(client, "recallforge_put_assets", { p_key: key, p_assets: batch });
-    batch.forEach((asset) => known.add(asset.id));
-    batch = [];
-    batchChars = 0;
-  };
-  for (const asset of pending) {
-    if (
-      batch.length > 0 &&
-      (batchChars + asset.dataUrl.length > CLOUD_ASSET_UPLOAD_BATCH_CHARS || batch.length >= CLOUD_ASSET_UPLOAD_BATCH_COUNT)
-    ) {
-      await flush();
-    }
-    batch.push({
-      id: asset.id,
-      dataUrl: asset.dataUrl,
-      mimeType: asset.mimeType || getDataUrlMimeType(asset.dataUrl),
-      byteSize: asset.byteSize || getDataUrlApproxByteSize(asset.dataUrl),
-      createdAt: asset.createdAt
+  const known = await getCloudKnownAssetIds();
+  for (const id of referenced) {
+    if (known.has(id)) continue;
+    // この端末にない画像は、持っている端末が送る。
+    const dataUrl = await readImageDataUrlForTransfer(id, { allowCloud: false });
+    if (!isSupportedImageDataUrl(dataUrl)) continue;
+    await callImageFunction("put", {
+      id,
+      mimeType: getDataUrlMimeType(dataUrl),
+      data: dataUrl.slice(dataUrl.indexOf(",") + 1)
     });
-    batchChars += asset.dataUrl.length;
+    known.add(id);
   }
-  await flush();
 }
 
-async function downloadMissingCloudAssets(client, key) {
-  const missing = [...getReferencedImageIds(getActiveCards())].filter(
-    (id) => !isSupportedImageDataUrl(state.assets?.[id]?.dataUrl)
-  );
-  if (missing.length === 0) return;
-  let received = 0;
-  for (let index = 0; index < missing.length; index += CLOUD_ASSET_FETCH_BATCH) {
-    const rows = await callCloudRpc(client, "recallforge_get_assets", {
-      p_key: key,
-      p_ids: missing.slice(index, index + CLOUD_ASSET_FETCH_BATCH)
+// この先しばらくで復習するカードの画像だけ、先に端末の保存箱へ取っておく（電波がなくても見られるように）。
+async function prefetchUpcomingCardImages() {
+  const soon = Date.now() + IMAGE_PREFETCH_WINDOW_MS;
+  const upcoming = getActiveCards().filter((card) => {
+    const due = new Date(card?.dueAt || 0).getTime();
+    return !Number.isFinite(due) || due <= soon;
+  });
+  const missing = [];
+  for (const id of getReferencedImageIds(upcoming)) {
+    if (imageMemoryCache.has(id) || getInlineAssetDataUrl(id)) continue;
+    if (await hasAssetInIndexedDb(id).catch(() => false)) continue;
+    missing.push(id);
+    if (missing.length >= IMAGE_PREFETCH_MAX_PER_SYNC) break;
+  }
+  if (missing.length > 0) await downloadCloudImages(missing, { remember: false });
+}
+
+// 画像をクラウドから受け取り、端末の保存箱に入れる。受け取れた画像を Map（id → データURL）で返す。
+async function downloadCloudImages(ids, { remember = false } = {}) {
+  const received = new Map();
+  const wanted = [...new Set(ids || [])].filter((id) => /^[A-Za-z0-9_-]{1,100}$/.test(id));
+  if (wanted.length === 0 || !hasSyncKey()) return received;
+
+  const keep = async (id, dataUrl, createdAt) => {
+    if (!isSupportedImageDataUrl(dataUrl)) return;
+    const meta = state.assets?.[id] || {};
+    await saveAssetToIndexedDb({
+      id,
+      dataUrl,
+      createdAt: normalizeText(createdAt) || normalizeText(meta.createdAt) || new Date().toISOString(),
+      mimeType: getDataUrlMimeType(dataUrl),
+      byteSize: getDataUrlApproxByteSize(dataUrl)
+    }).catch(() => {});
+    if (remember) rememberImageDataUrl(id, dataUrl);
+    received.set(id, dataUrl);
+  };
+
+  // 1. 画像置き場（v42〜）。うまくいかなくても、v41までの表から読むのは続ける。
+  try {
+    for (let index = 0; index < wanted.length; index += CLOUD_IMAGE_URL_BATCH) {
+      const batch = wanted.slice(index, index + CLOUD_IMAGE_URL_BATCH);
+      const data = await callImageFunction("urls", { ids: batch });
+      const urls = data.urls && typeof data.urls === "object" ? data.urls : {};
+      for (const id of batch) {
+        if (!urls[id]) continue;
+        cloudKnownAssetIds?.add(id);
+        const response = await fetch(urls[id]);
+        if (!response.ok) continue;
+        const blob = await response.blob();
+        const mimeType = /^image\//.test(blob.type) ? blob.type : state.assets?.[id]?.mimeType || "image/png";
+        await keep(id, await readFileAsDataUrl(new Blob([blob], { type: mimeType })));
+      }
+    }
+  } catch (error) {
+    console.warn("RecallForge image storage unavailable", error);
+  }
+
+  // 2. まだ画像置き場にない画像は、v41までの表から読む。
+  const legacy = wanted.filter((id) => !received.has(id));
+  if (legacy.length > 0) {
+    const client = requireCloudClient();
+    for (let index = 0; index < legacy.length; index += CLOUD_ASSET_FETCH_BATCH) {
+      const rows = await callCloudRpc(client, "recallforge_get_assets", {
+        p_key: getSyncKey(),
+        p_ids: legacy.slice(index, index + CLOUD_ASSET_FETCH_BATCH)
+      });
+      for (const row of Array.isArray(rows) ? rows : []) {
+        if (row?.id && legacy.includes(row.id)) await keep(row.id, row.dataUrl, row.createdAt);
+      }
+    }
+    // v41までの表から受け取った画像は、その場で画像置き場へ移しておく（次からはそちらから読む）。
+    legacy.filter((id) => received.has(id)).forEach((id) => {
+      const dataUrl = received.get(id);
+      callImageFunction("put", { id, mimeType: getDataUrlMimeType(dataUrl), data: dataUrl.slice(dataUrl.indexOf(",") + 1) })
+        .then(() => cloudKnownAssetIds?.add(id))
+        .catch(() => {});
     });
-    for (const row of Array.isArray(rows) ? rows : []) {
-      if (!row?.id || !isSupportedImageDataUrl(row.dataUrl)) continue;
-      const asset = {
-        id: row.id,
-        dataUrl: row.dataUrl,
-        createdAt: normalizeText(row.createdAt) || new Date().toISOString(),
-        mimeType: row.mimeType || getDataUrlMimeType(row.dataUrl),
-        byteSize: row.byteSize || getDataUrlApproxByteSize(row.dataUrl)
-      };
-      if (!state.assets) state.assets = {};
-      state.assets[asset.id] = asset;
-      cloudKnownAssetIds?.add(asset.id);
-      await saveAssetToIndexedDb(asset).catch(() => {});
-      received += 1;
-    }
   }
-  if (received > 0) {
-    // 画像の受け取りはこの端末の変更ではないので、同期の予約はしない。
-    suppressCloudAutoSync = true;
-    try {
-      saveState();
-    } finally {
-      suppressCloudAutoSync = false;
-    }
-    renderAll();
-  }
+  return received;
 }
 
 // ---- 同期データの形とマージ ----
@@ -3363,7 +3573,7 @@ function applySyncedState(nextState, { persistAssets = true } = {}) {
       }
     });
     compactStoredCardImages();
-    if (persistAssets) saveAssetsToIndexedDb(state.assets).catch(() => {});
+    if (persistAssets) moveInlineAssetsToIndexedDb().catch(() => {});
     // 学習中のカードが同期後も残っていれば、表示中の答えを維持する。
     // これがないとバックグラウンド同期のたびに答えが閉じてしまう。
     const survivingCard = previousStudyCardId

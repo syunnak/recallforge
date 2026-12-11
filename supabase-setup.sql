@@ -400,6 +400,57 @@ grant execute on function public.recallforge_put_assets(text, jsonb) to anon, au
 grant execute on function public.recallforge_get_assets(text, jsonb) to anon, authenticated;
 
 -- ---------------------------------------------------------------------------
+-- v42〜：解説画像の置き場（Supabase Storage）
+--   画像の本体は非公開バケット recallforge-images に「画像フォルダ名/画像id」で置く。
+--   データベースの容量（無料枠500MB）とは別枠（無料枠1GB）で、base64にしないぶん小さい。
+--   アプリは Edge Function「recallforge-images」を通してだけ画像を出し入れする（同期キーを照合する）。
+--   画像フォルダ名は同期キーとは別の固定値なので、キーを作り直しても画像はそのまま使える。
+--   v41までの画像用の表（recallforge_vault_assets）は残してあり、v42は足りない画像をそこからも読む。
+-- ---------------------------------------------------------------------------
+
+alter table public.recallforge_vault add column if not exists image_folder text;
+update public.recallforge_vault
+   set image_folder = replace(gen_random_uuid()::text, '-', '')
+ where image_folder is null;
+alter table public.recallforge_vault alter column image_folder set default replace(gen_random_uuid()::text, '-', '');
+alter table public.recallforge_vault alter column image_folder set not null;
+create unique index if not exists recallforge_vault_image_folder_key on public.recallforge_vault (image_folder);
+
+-- 同期キーを確かめ、画像フォルダ名を返す（Edge Function 専用。アプリからは直接呼べない）。
+create or replace function public.recallforge_image_folder(p_key text)
+returns text
+language plpgsql
+stable
+security definer
+set search_path = ''
+as $$
+declare
+  v_folder text;
+begin
+  select image_folder
+    into v_folder
+    from public.recallforge_vault
+   where key_hash = public.recallforge_key_hash(p_key);
+  if not found or v_folder is null then
+    raise exception 'RF_BAD_KEY';
+  end if;
+  return v_folder;
+end;
+$$;
+
+revoke all on function public.recallforge_image_folder(text) from public, anon, authenticated;
+grant execute on function public.recallforge_image_folder(text) to service_role;
+
+-- 非公開バケット。1枚5MBまで、画像の形式だけ。公開キー向けの読み書きの許可（ポリシー）は作らない。
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+values ('recallforge-images', 'recallforge-images', false, 5242880,
+        array['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
+on conflict (id) do update
+  set public = false,
+      file_size_limit = excluded.file_size_limit,
+      allowed_mime_types = excluded.allowed_mime_types;
+
+-- ---------------------------------------------------------------------------
 -- 旧方式（誰でも読み書きできた共有行）を閉じる。データは消さずに残す。
 -- ---------------------------------------------------------------------------
 
