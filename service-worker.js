@@ -1,11 +1,11 @@
-const CACHE_NAME = "recallforge-static-v41";
+const CACHE_NAME = "recallforge-static-v42";
 const ASSETS = [
   "./",
   "./index.html",
   "./cloud-config.js",
   "./vendor/supabase.min.js",
-  "./styles.css?v=41",
-  "./main.js?v=41",
+  "./styles.css?v=42",
+  "./main.js?v=42",
   "./manifest.webmanifest",
   "./icon.svg"
 ];
@@ -25,6 +25,9 @@ self.addEventListener("activate", (event) => {
 
 self.addEventListener("fetch", (event) => {
   if (event.request.method !== "GET") return;
+  // v42〜: アプリ自身のファイルだけをキャッシュする。画像置き場（Supabase）などほかのサイトからの取得はそのまま通す
+  // （画像は署名付きURLが毎回変わるので、キャッシュするとたまる一方になる。画像はアプリ側で端末に保存している）。
+  if (new URL(event.request.url).origin !== self.location.origin) return;
   if (event.request.mode === "navigate") {
     event.respondWith(fetch(event.request).catch(() => caches.match("./index.html")));
     return;
