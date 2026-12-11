@@ -3397,6 +3397,16 @@ async function downloadCloudImages(ids, { remember = false } = {}) {
       mimeType: getDataUrlMimeType(dataUrl),
       byteSize: getDataUrlApproxByteSize(dataUrl)
     }).catch(() => {});
+    // 画像の目録（state.assets）にも載せておく。v41に戻したときも、この端末の保存箱から画像を見つけられるように。
+    if (!state.assets) state.assets = {};
+    if (!state.assets[id]) {
+      state.assets[id] = {
+        id,
+        createdAt: normalizeText(createdAt) || new Date().toISOString(),
+        mimeType: getDataUrlMimeType(dataUrl),
+        byteSize: getDataUrlApproxByteSize(dataUrl)
+      };
+    }
     if (remember) rememberImageDataUrl(id, dataUrl);
     received.set(id, dataUrl);
   };
