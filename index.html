@@ -13,7 +13,7 @@
     <link rel="manifest" href="manifest.webmanifest" />
     <link rel="icon" href="icon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="icon.svg" />
-    <link rel="stylesheet" href="styles.css?v=39" />
+    <link rel="stylesheet" href="styles.css?v=40" />
   </head>
   <body>
     <div class="app-shell">
@@ -67,6 +67,8 @@
               <button class="ghost-button" id="practiceAnyButton">全カードから練習</button>
             </div>
           </header>
+
+          <div class="backlog-notice" id="backlogNotice" role="status" hidden></div>
 
           <div class="study-layout">
             <article class="study-card" id="studyCard">
@@ -233,7 +235,7 @@
               <div class="sync-actions">
                 <button class="primary-button" type="button" id="cloudSyncButton">今すぐ同期</button>
               </div>
-              <p class="sync-note">同期キーを入れた端末どうしで、カードの作成・復習・編集・削除・画像・デッキ・間隔プリセットが自動でそろいます。キーは端末の中にだけ保存され、キーを知らない人はクラウドのデータを読むことも書くこともできません。同期はつねに両方のカードを足し合わせる方式（マージ）なので、空の端末で開いても、他の端末のカードが消えることはありません。キーは1回入れれば、次からは入力不要です。</p>
+              <p class="sync-note">同期キーを入れた端末どうしで、カードの作成・復習・編集・削除・画像・デッキ・間隔プリセット・たまったカードの出し方が自動でそろいます。キーは端末の中にだけ保存され、キーを知らない人はクラウドのデータを読むことも書くこともできません。同期はつねに両方のカードを足し合わせる方式（マージ）なので、空の端末で開いても、他の端末のカードが消えることはありません。キーは1回入れれば、次からは入力不要です。</p>
             </section>
 
             <section class="settings-section">
@@ -248,6 +250,19 @@
                 </label>
               </form>
               <div class="deck-list" id="deckList"></div>
+            </section>
+            <section class="settings-section backlog-settings">
+              <h3>たまったカードの出し方</h3>
+              <div class="sync-status" id="backlogStatus">使っていません。</div>
+              <label>
+                1日に出す枚数
+                <input id="backlogPerDayInput" type="number" min="1" max="50" step="1" value="3" inputmode="numeric" />
+              </label>
+              <div class="form-actions">
+                <button class="primary-button" type="button" id="backlogStartButton">今たまっているカードを1日この枚数ずつ出す</button>
+                <button class="ghost-button" type="button" id="backlogStopButton" hidden>やめて全部出す</button>
+              </div>
+              <p class="sync-note">ボタンを押した時点で期限が来ているカードを、期限の古い順に1日この枚数ずつ「今日の復習」に出します。自分で間隔を選んだカードは、これまでどおり期限が来れば出ます（今日「1日」を選んだカードが2枚あれば、明日は3＋2＝5枚）。学習を休んだ日があっても、翌日の枚数は増えません。カードの期限そのものは書き換えません。</p>
             </section>
             <section class="settings-section">
               <h3>復習間隔プリセット</h3>
@@ -278,6 +293,6 @@
 
     <script src="vendor/supabase.min.js"></script>
     <script src="cloud-config.js"></script>
-    <script src="main.js?v=39"></script>
+    <script src="main.js?v=40"></script>
   </body>
 </html>

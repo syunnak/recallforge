@@ -53,7 +53,12 @@ const PRESETS_VERSION = 2;
 const DEFAULT_DECKS = [DEFAULT_DECK_NAME, "IT関連", "AI関連"];
 
 // 端末間で「新しく変えた方を採用する」設定項目（settings.fieldUpdatedAt に変更日時を記録）。
-const SYNCED_SETTING_FIELDS = ["presets", "shuffle"];
+const SYNCED_SETTING_FIELDS = ["presets", "shuffle", "backlogPlan"];
+// v40〜: たまったカードを1日○枚ずつ出す。既定の枚数と上限。
+const BACKLOG_PER_DAY_DEFAULT = 3;
+const BACKLOG_PER_DAY_MAX = 50;
+// 前日以前から期限切れのカードがこの枚数以上あるとき、学習画面で「1日○枚ずつ出す」を提案する。
+const BACKLOG_SUGGEST_MIN = 10;
 // v38以前に既定から変えてあった設定に付ける日時。既定のままの端末には勝ち、v39以降の変更には負ける。
 const LEGACY_SETTING_STAMP = "2000-01-01T00:00:00.000Z";
 
@@ -100,6 +105,11 @@ function bindElements() {
     deckFilter: document.getElementById("deckFilter"),
     practiceAnyButton: document.getElementById("practiceAnyButton"),
     shuffleToggle: document.getElementById("shuffleToggle"),
+    backlogNotice: document.getElementById("backlogNotice"),
+    backlogStatus: document.getElementById("backlogStatus"),
+    backlogPerDayInput: document.getElementById("backlogPerDayInput"),
+    backlogStartButton: document.getElementById("backlogStartButton"),
+    backlogStopButton: document.getElementById("backlogStopButton"),
     studyCard: document.getElementById("studyCard"),
     intervalButtons: document.getElementById("intervalButtons"),
     customDateTime: document.getElementById("customDateTime"),
@@ -184,6 +194,10 @@ function bindEvents() {
     answerVisible = false;
     renderStudy();
   });
+
+  els.backlogStartButton?.addEventListener("click", () => startBacklogPlan(els.backlogPerDayInput.value));
+  els.backlogStopButton?.addEventListener("click", stopBacklogPlan);
+  els.backlogPerDayInput?.addEventListener("change", () => changeBacklogPerDay(els.backlogPerDayInput.value));
 
   els.scheduleCustomDate.addEventListener("click", () => {
     if (!currentStudyCardId || !els.customDateTime.value) return;
@@ -283,7 +297,9 @@ function createDefaultState() {
       shuffle: false,
       // v39〜: 設定ごとの最終変更日時と、デッキの追加・削除の記録（端末間の同期用）
       fieldUpdatedAt: {},
-      deckLog: {}
+      deckLog: {},
+      // v40〜: たまったカードの出し方。{ startedAt, perDay } または null（使わない）
+      backlogPlan: null
     }
   };
 }
@@ -367,6 +383,7 @@ function normalizeLoadedState(input) {
   if (!stamps.shuffle && nextState.settings.shuffle) stamps.shuffle = LEGACY_SETTING_STAMP;
   nextState.settings.fieldUpdatedAt = stamps;
   nextState.settings.shuffle = Boolean(nextState.settings.shuffle);
+  nextState.settings.backlogPlan = normalizeBacklogPlan(nextState.settings.backlogPlan);
   nextState.assets = normalizeAssets(nextState.assets);
   return nextState;
 }
@@ -508,6 +525,7 @@ function renderAll() {
   updateCardBackPreview();
   renderStats();
   renderIntervals();
+  renderBacklogNotice();
   renderStudy();
   renderCardList();
   renderSettings();
@@ -560,6 +578,25 @@ function renderStudy() {
   saveStudySession();
 
   if (!card) {
+    const status = getBacklogStatus();
+    const deck = els.deckFilter?.value || "all";
+    const waiting = status ? status.backlog.filter((item) => deck === "all" || item.deck === deck) : [];
+    if (waiting.length > 0) {
+      // 今日の分は終わったが、たまった分が残っている。やる気がある日は1枚ずつ追加で出せる。
+      els.studyCard.innerHTML = `
+        <div class="empty-state">
+          <h3>今日の分は終わりました</h3>
+          <p>たまったカードは残り${status.backlog.length}枚です。明日また${status.plan.perDay}枚出ます。</p>
+          <button class="secondary-button" type="button" data-backlog-extra>たまった分からもう1枚</button>
+        </div>
+      `;
+      els.studyCard.querySelector("[data-backlog-extra]").addEventListener("click", () => {
+        currentStudyCardId = waiting[0].id;
+        answerVisible = false;
+        renderStudy();
+      });
+      return;
+    }
     els.studyCard.innerHTML = `
       <div class="empty-state">
         <h3>復習するカードはありません</h3>
@@ -573,7 +610,7 @@ function renderStudy() {
 
   const prompt = escapeHtml(card.front);
   const answer = renderRichText(card.back);
-  const dueLabel = isDue(card) ? "復習対象" : `予定: ${formatRelative(card.dueAt)}`;
+  const dueLabel = isBacklogCard(card) ? "たまった分" : isDue(card) ? "復習対象" : `予定: ${formatRelative(card.dueAt)}`;
 
   els.studyCard.innerHTML = `
     <div class="study-meta">
@@ -701,6 +738,7 @@ function renderCardList() {
     return;
   }
 
+  const backlogLabels = getBacklogScheduleLabels();
   els.cardList.innerHTML = cards
     .map(
       (card) => `
@@ -715,7 +753,7 @@ function renderCardList() {
           <span class="tag">${escapeHtml(card.deck)}</span>
           ${renderCardTagChips(card.tags)}
         </div>
-        <p>次回: ${formatDateTime(card.dueAt)}</p>
+        <p>次回: ${escapeHtml(backlogLabels.get(card.id) || formatDateTime(card.dueAt))}</p>
         <div class="card-actions">
           <button class="secondary-button" data-edit-card="${card.id}">編集</button>
           <button class="danger-button" data-delete-card="${card.id}">削除</button>
@@ -741,6 +779,7 @@ function renderCardList() {
 
 function renderSettings() {
   renderCloudStatus();
+  renderBacklogSettings();
   const counts = getDeckCounts();
   els.deckList.innerHTML = getDeckNames()
     .map(
@@ -799,16 +838,222 @@ function getActiveCards() {
   return state.cards.filter((card) => card.status === "active");
 }
 
+// 「今日の復習」に出すカード（すべてのデッキ）。
 function getDueCards() {
-  return getActiveCards().filter(isDue);
+  return getTodayCards("all");
 }
 
 function getStudyQueue(includeFuture) {
   const deck = els.deckFilter?.value || "all";
+  if (!includeFuture) return getTodayCards(deck);
   return getActiveCards()
     .filter((card) => deck === "all" || card.deck === deck)
-    .filter((card) => includeFuture || isDue(card))
-    .sort((a, b) => new Date(a.dueAt) - new Date(b.dueAt));
+    .sort(compareCardsByDue);
+}
+
+function compareCardsByDue(a, b) {
+  const diff = getTimeValue(a.dueAt) - getTimeValue(b.dueAt);
+  if (diff) return diff;
+  return String(a.id).localeCompare(String(b.id));
+}
+
+function getTimeValue(value) {
+  const time = new Date(value).getTime();
+  return Number.isFinite(time) ? time : 0;
+}
+
+// ---- たまったカードを1日○枚ずつ出す（v40〜） ----
+// 「開始」を押した時点で期限が来ていたカード（期限 ≦ startedAt）を「たまった分」とし、
+// 期限の古い順に、1日 perDay 枚だけ今日の復習に出す。
+// 自分で間隔を選んだカードは、これまでどおり期限が来ればそのまま出る
+// （今日「1日」を選んだカードが2枚あれば、明日は perDay＋2 枚になる）。
+// たまった分のカードを一度復習すると、期限が未来に移るので「たまった分」から外れる。
+// 今日出した枚数は、復習記録の backlog 目印から数える。端末をまたいでも同じ枚数になり、
+// 学習を休んだ日の分が翌日に積み増されることもない。カードの期限そのものは書き換えない。
+function normalizeBacklogPlan(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const startedAt = normalizeText(value.startedAt);
+  if (!startedAt || Number.isNaN(new Date(startedAt).getTime())) return null;
+  return { startedAt, perDay: clampBacklogPerDay(value.perDay) };
+}
+
+function clampBacklogPerDay(value) {
+  const count = Number.parseInt(value, 10);
+  if (!Number.isFinite(count)) return BACKLOG_PER_DAY_DEFAULT;
+  return Math.min(BACKLOG_PER_DAY_MAX, Math.max(1, count));
+}
+
+function getBacklogPlan() {
+  return normalizeBacklogPlan(state.settings.backlogPlan);
+}
+
+function isBacklogCard(card, plan = getBacklogPlan()) {
+  if (!plan || !card || card.status !== "active") return false;
+  const due = new Date(card.dueAt).getTime();
+  return Number.isFinite(due) && due <= new Date(plan.startedAt).getTime();
+}
+
+function getStartOfLocalDay(time = Date.now()) {
+  const date = new Date(time);
+  date.setHours(0, 0, 0, 0);
+  return date.getTime();
+}
+
+// たまった分の状況。plan がなければ null。
+// backlog：まだ出していないたまった分（期限の古い順）。remainingToday：今日あと何枚出せるか。
+function getBacklogStatus() {
+  const plan = getBacklogPlan();
+  if (!plan) return null;
+  const backlog = getActiveCards()
+    .filter((card) => isBacklogCard(card, plan))
+    .sort(compareCardsByDue);
+  const todayStart = getStartOfLocalDay();
+  const doneTodayIds = new Set(
+    state.reviews
+      .filter((review) => review?.backlog && getTimeValue(review.reviewedAt) >= todayStart)
+      .map((review) => review.cardId)
+  );
+  return {
+    plan,
+    backlog,
+    doneToday: doneTodayIds.size,
+    remainingToday: Math.max(0, plan.perDay - doneTodayIds.size)
+  };
+}
+
+// 今日の復習に出すカード：期限が来たカード（たまった分を除く）＋ たまった分から今日の残り枚数。
+function getTodayCards(deck) {
+  const status = getBacklogStatus();
+  const inDeck = (card) => deck === "all" || card.deck === deck;
+  const regular = getActiveCards().filter(
+    (card) => inDeck(card) && isDue(card) && !(status && isBacklogCard(card, status.plan))
+  );
+  const released = status ? status.backlog.filter(inDeck).slice(0, status.remainingToday) : [];
+  return [...released, ...regular].sort(compareCardsByDue);
+}
+
+// 前日以前から期限切れのカードの枚数（たまった分として出しているカードは除く）。提案の表示に使う。
+function countStaleDueCards() {
+  const plan = getBacklogPlan();
+  const todayStart = getStartOfLocalDay();
+  return getActiveCards().filter(
+    (card) => getTimeValue(card.dueAt) < todayStart && !isBacklogCard(card, plan)
+  ).length;
+}
+
+// 「今たまっているカードを1日○枚ずつ出す」。押した時点で期限が来ているカードが対象。
+function startBacklogPlan(perDayValue) {
+  const perDay = clampBacklogPerDay(perDayValue);
+  const now = new Date();
+  const dueCount = getActiveCards().filter((card) => getTimeValue(card.dueAt) <= now.getTime()).length;
+  if (dueCount === 0) {
+    showMessage("たまったカードはありません", "今は期限が来ているカードがないので、このままで大丈夫です。");
+    return;
+  }
+  const days = Math.ceil(dueCount / perDay);
+  if (!window.confirm(`今期限が来ている${dueCount}枚を、今日から1日${perDay}枚ずつ出します（${days}日ほどで出し終わります）。よろしいですか？`)) return;
+  state.settings.backlogPlan = { startedAt: now.toISOString(), perDay };
+  touchSettingsField("backlogPlan");
+  currentStudyCardId = null;
+  answerVisible = false;
+  persistAndRender();
+}
+
+function stopBacklogPlan() {
+  if (!getBacklogPlan()) return;
+  if (!window.confirm("1日ずつ分けて出すのをやめて、たまっているカードをすべて今日の復習に戻しますか？")) return;
+  state.settings.backlogPlan = null;
+  touchSettingsField("backlogPlan");
+  persistAndRender();
+}
+
+function changeBacklogPerDay(value) {
+  const plan = getBacklogPlan();
+  const perDay = clampBacklogPerDay(value);
+  if (els.backlogPerDayInput) els.backlogPerDayInput.value = String(perDay);
+  if (!plan || plan.perDay === perDay) return;
+  state.settings.backlogPlan = { ...plan, perDay };
+  touchSettingsField("backlogPlan");
+  persistAndRender();
+}
+
+// たまった分の残り枚数から、出し終わるまでの日数（今日を含む）を見積もる。
+function estimateBacklogDays(status) {
+  const left = status.backlog.length;
+  if (left === 0) return 0;
+  if (left <= status.remainingToday) return 1;
+  // 今日の分が残っていれば今日も1日と数える。今日の分を終えていれば明日から数える。
+  const today = status.remainingToday > 0 ? 1 : 0;
+  return today + Math.ceil((left - status.remainingToday) / status.plan.perDay);
+}
+
+// 一覧の「次回」に出す、たまった分のおおよその出題日。
+function getBacklogScheduleLabels() {
+  const labels = new Map();
+  const status = getBacklogStatus();
+  if (!status) return labels;
+  const todayStart = getStartOfLocalDay();
+  status.backlog.forEach((card, index) => {
+    if (index < status.remainingToday) {
+      labels.set(card.id, "今日（たまった分）");
+      return;
+    }
+    const daysAhead = Math.ceil((index - status.remainingToday + 1) / status.plan.perDay);
+    const day = new Date(todayStart);
+    day.setDate(day.getDate() + daysAhead);
+    labels.set(card.id, `${day.getMonth() + 1}/${day.getDate()}ごろ（たまった分）`);
+  });
+  return labels;
+}
+
+function renderBacklogNotice() {
+  if (!els.backlogNotice) return;
+  const status = getBacklogStatus();
+  if (status && status.backlog.length > 0) {
+    const days = estimateBacklogDays(status);
+    const finish = days <= 1 ? "今日で出し終わります" : `あと${days}日ほどで出し終わります`;
+    els.backlogNotice.className = "backlog-notice";
+    els.backlogNotice.innerHTML = `
+      <span>たまったカード：残り${status.backlog.length}枚。1日${status.plan.perDay}枚ずつ出しています（今日はあと${status.remainingToday}枚。${finish}）。</span>
+    `;
+    els.backlogNotice.hidden = false;
+    return;
+  }
+  const staleCount = countStaleDueCards();
+  if (staleCount >= BACKLOG_SUGGEST_MIN) {
+    const perDay = clampBacklogPerDay(els.backlogPerDayInput?.value || status?.plan.perDay || BACKLOG_PER_DAY_DEFAULT);
+    els.backlogNotice.className = "backlog-notice is-suggestion";
+    els.backlogNotice.innerHTML = `
+      <span>期限を過ぎたカードが${staleCount}枚たまっています。毎日少しずつ出すこともできます。</span>
+      <button class="primary-button" type="button" data-backlog-start>1日${perDay}枚ずつ出す</button>
+    `;
+    els.backlogNotice.querySelector("[data-backlog-start]").addEventListener("click", () => startBacklogPlan(perDay));
+    els.backlogNotice.hidden = false;
+    return;
+  }
+  els.backlogNotice.hidden = true;
+  els.backlogNotice.innerHTML = "";
+}
+
+function renderBacklogSettings() {
+  if (!els.backlogStatus) return;
+  const status = getBacklogStatus();
+  const active = Boolean(status && status.backlog.length > 0);
+  if (status && document.activeElement !== els.backlogPerDayInput) {
+    els.backlogPerDayInput.value = String(status.plan.perDay);
+  }
+  if (active) {
+    const days = estimateBacklogDays(status);
+    els.backlogStatus.textContent = `残り${status.backlog.length}枚を、1日${status.plan.perDay}枚ずつ出しています。今日はあと${status.remainingToday}枚です（${days <= 1 ? "今日で出し終わります" : `あと${days}日ほど`}）。`;
+    els.backlogStatus.classList.add("is-online");
+  } else if (status) {
+    els.backlogStatus.textContent = "たまっていたカードはすべて出し終わりました。いまは期限が来たカードをすべて出しています。";
+    els.backlogStatus.classList.remove("is-online");
+  } else {
+    els.backlogStatus.textContent = "使っていません。期限が来たカードをすべて今日の復習に出しています。";
+    els.backlogStatus.classList.remove("is-online");
+  }
+  els.backlogStopButton.hidden = !active;
 }
 
 // 次に出すカードを選ぶ。シャッフルがオンなら、作った順（＝期限順）ではなく
@@ -831,6 +1076,8 @@ function scheduleCurrentCard(minutes, label) {
   const card = getCard(currentStudyCardId);
   if (!card) return;
   const now = Date.now();
+  // たまった分のカードだったかを、期限を書き換える前に判定して記録する（今日出した枚数を数えるため）。
+  const fromBacklog = isBacklogCard(card);
   card.intervalMinutes = minutes;
   card.dueAt = new Date(now + minutes * 60000).toISOString();
   card.updatedAt = new Date(now).toISOString();
@@ -839,7 +1086,8 @@ function scheduleCurrentCard(minutes, label) {
     cardId: card.id,
     label,
     intervalMinutes: minutes,
-    reviewedAt: new Date(now).toISOString()
+    reviewedAt: new Date(now).toISOString(),
+    ...(fromBacklog ? { backlog: true } : {})
   });
   currentStudyCardId = null;
   answerVisible = false;
@@ -3101,7 +3349,7 @@ function getItemTime(item, preferredKey) {
 }
 
 // 設定のマージ。
-// ・プリセットとシャッフル：変更日時の新しい方（同時刻・記録なしはクラウド側）。
+// ・プリセット、シャッフル、たまったカードの出し方：変更日時の新しい方（同時刻・記録なしはクラウド側）。
 // ・デッキ：両方の一覧を合わせ、追加・削除の記録は項目ごとに新しい方を採用。削除の反映は normalizeLoadedState。
 // ・除外語：両方を合わせる。
 function mergeSettings(localSettings, remoteSettings) {
@@ -3118,12 +3366,14 @@ function mergeSettings(localSettings, remoteSettings) {
   });
   const presetSource = localIsNewer("presets") ? local : remote;
   const shuffleSource = localIsNewer("shuffle") ? local : remote;
+  const backlogSource = localIsNewer("backlogPlan") ? local : remote;
   return {
     ...local,
     ...remote,
     presets: Array.isArray(presetSource.presets) ? presetSource.presets.map((preset) => ({ ...preset })) : [],
     presetsVersion: presetSource.presetsVersion,
     shuffle: Boolean(shuffleSource.shuffle),
+    backlogPlan: normalizeBacklogPlan(backlogSource.backlogPlan),
     fieldUpdatedAt,
     deckLog: mergeDeckLogs(local.deckLog, remote.deckLog),
     decks: normalizeDeckList([...(remoteSettings?.decks || []), ...(localSettings?.decks || [])]),

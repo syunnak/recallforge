@@ -919,6 +919,33 @@ form,
   line-height: 1.6;
 }
 
+/* v40〜: たまったカードを1日○枚ずつ出す */
+.backlog-notice {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 18px;
+  padding: 12px 14px;
+  border: 1px solid #b9d7ce;
+  border-radius: var(--radius);
+  background: var(--primary-soft);
+  color: var(--primary-strong);
+  font-weight: 800;
+  line-height: 1.5;
+}
+
+.backlog-notice.is-suggestion {
+  border-color: #e7c3b2;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.backlog-settings input[type="number"] {
+  max-width: 140px;
+}
+
 dialog {
   width: min(420px, calc(100vw - 32px));
   border: 1px solid var(--line);
