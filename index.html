@@ -13,7 +13,7 @@
     <link rel="manifest" href="manifest.webmanifest" />
     <link rel="icon" href="icon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="icon.svg" />
-    <link rel="stylesheet" href="styles.css?v=43" />
+    <link rel="stylesheet" href="styles.css?v=44" />
   </head>
   <body>
     <div class="app-shell">
@@ -141,8 +141,18 @@
                   <button class="secondary-button" type="button" id="pasteBackImageButton">コピー画像を貼り付け</button>
                   <input type="file" id="cardBackImageFile" accept="image/*" hidden />
                 </div>
+                <div class="card-link-actions" id="cardLinkActions" hidden>
+                  <button class="secondary-button" type="button" id="fixCardLinksButton" hidden>関連カードのリンクをIDで固定</button>
+                  <button class="secondary-button" type="button" id="copyCardLinkButton" hidden>このカードへのリンク記法をコピー</button>
+                </div>
                 <div class="back-preview-panel" id="cardBackPreviewPanel" hidden>
-                  <div class="preview-label">解説プレビュー</div>
+                  <div class="preview-head">
+                    <div class="preview-label">解説プレビュー</div>
+                    <div class="toggle-tools" id="previewToggleTools" hidden>
+                      <button class="ghost-button toggle-tool" type="button" data-toggle-all="open">すべて開く</button>
+                      <button class="ghost-button toggle-tool" type="button" data-toggle-all="close">すべて閉じる</button>
+                    </div>
+                  </div>
                   <div class="back-preview" id="cardBackPreview"></div>
                 </div>
                 <label>
@@ -268,6 +278,16 @@
       <button class="primary-button" id="reloadUpdateButton" type="button">更新</button>
     </div>
 
+    <dialog id="cardLinkDialog" class="card-link-dialog" aria-labelledby="cardLinkDialogTitle">
+      <form method="dialog">
+        <h3 id="cardLinkDialogTitle">関連カード</h3>
+        <p id="cardLinkDialogMessage"></p>
+        <ul class="card-link-candidates" id="cardLinkCandidates" hidden></ul>
+        <div class="form-actions" id="cardLinkDialogActions" hidden></div>
+        <button class="ghost-button" value="close">閉じる</button>
+      </form>
+    </dialog>
+
     <dialog id="messageDialog">
       <form method="dialog">
         <h3 id="dialogTitle">通知</h3>
@@ -278,6 +298,6 @@
 
     <script src="vendor/supabase.min.js"></script>
     <script src="cloud-config.js"></script>
-    <script src="main.js?v=43"></script>
+    <script src="main.js?v=44"></script>
   </body>
 </html>

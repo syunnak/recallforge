@@ -41,6 +41,16 @@ const ASSET_DB_NAME = "recallforge-assets-v1";
 const ASSET_DB_STORE = "images";
 const CARD_IMAGE_ADD_BUTTON_TEXT = "解説に画像を追加";
 const CARD_IMAGE_PASTE_BUTTON_TEXT = "コピー画像を貼り付け";
+// v44〜: 裏面の折りたたみ（:::toggle）・意味付き強調（:key[] など）・関連カード（[[card:...]]）。
+// 書き方は docs/card-notation.md を参照。
+const TOGGLE_MAX_DEPTH = 6; // これより深い折りたたみは、記法を文字のまま表示する
+const TOGGLE_OPEN_PATTERN = /^:::toggle(?:[ \t\u3000]+(.*))?$/;
+const TOGGLE_CLOSE_PATTERN = /^:::endtoggle$/;
+const SEMANTIC_MARK_MAX_LENGTH = 400;
+const SEMANTIC_MARK_MAX_DEPTH = 3;
+const CARD_LINK_ID_PATTERN = /^[A-Za-z0-9_-]{1,80}$/;
+const CARD_LINK_HISTORY_LIMIT = 20;
+const CARD_LINK_CANDIDATE_LIMIT = 8;
 const DEFAULT_DECK_NAME = "医療";
 const LEGACY_DEFAULT_DECK_NAME = "Default";
 const DEFAULT_CARD_TAGS = ["医療"];
@@ -90,6 +100,16 @@ let assetDbPromise = null;
 let assetStorageReady = false;
 const imageMemoryCache = new Map(); // 画像id → データURL（最近表示したものだけ）
 const imageLoadPromises = new Map(); // 読み込み中の画像（同じ画像を二重に取りに行かない）
+// v44〜: 折りたたみの開閉状態。同期や再描画では保ち、別のカードに移ると初期化する。
+let studyToggleState = { cardId: null, open: new Set() };
+let previewToggleOpen = new Set();
+let previewToggleGeneration = 0; // 編集するカードが変わるたびに増やす（前のカードの開閉を持ち込まない）
+// v44〜: 関連カードをたどった履歴（戻るボタン用）。{ cardId, answerVisible, openToggles, scrollY }
+let studyLinkHistory = [];
+let pendingDeepLinkCardId = "";
+let pendingStudyScrollY = null;
+let renderCardIndexDepth = 0;
+let renderCardIndexCache = null;
 
 const els = {};
 
@@ -99,6 +119,7 @@ document.addEventListener("DOMContentLoaded", () => {
   ensureInitialCards();
   restoreStudySession();
   renderAll();
+  handleCardDeepLink();
   initCloudSync();
   initImageAssetStorage().finally(runDailyAutoBackup);
   registerServiceWorker();
@@ -135,6 +156,15 @@ function bindElements() {
     cardBack: document.getElementById("cardBack"),
     cardBackPreviewPanel: document.getElementById("cardBackPreviewPanel"),
     cardBackPreview: document.getElementById("cardBackPreview"),
+    previewToggleTools: document.getElementById("previewToggleTools"),
+    cardLinkActions: document.getElementById("cardLinkActions"),
+    fixCardLinksButton: document.getElementById("fixCardLinksButton"),
+    copyCardLinkButton: document.getElementById("copyCardLinkButton"),
+    cardLinkDialog: document.getElementById("cardLinkDialog"),
+    cardLinkDialogTitle: document.getElementById("cardLinkDialogTitle"),
+    cardLinkDialogMessage: document.getElementById("cardLinkDialogMessage"),
+    cardLinkCandidates: document.getElementById("cardLinkCandidates"),
+    cardLinkDialogActions: document.getElementById("cardLinkDialogActions"),
     addBackImageButton: document.getElementById("addBackImageButton"),
     pasteBackImageButton: document.getElementById("pasteBackImageButton"),
     cardBackImageFile: document.getElementById("cardBackImageFile"),
@@ -178,6 +208,7 @@ function bindEvents() {
   els.deckFilter.addEventListener("change", () => {
     currentStudyCardId = null;
     answerVisible = false;
+    studyLinkHistory = [];
     renderStudy();
   });
 
@@ -186,6 +217,7 @@ function bindEvents() {
     if (card) {
       currentStudyCardId = card.id;
       answerVisible = false;
+      studyLinkHistory = [];
       renderStudy();
     }
   });
@@ -197,8 +229,19 @@ function bindEvents() {
     // 切り替えた効果がすぐ分かるよう、今のカードを解除して次を選び直す。
     currentStudyCardId = null;
     answerVisible = false;
+    studyLinkHistory = [];
     renderStudy();
   });
+
+  // v44〜: 学習画面の折りたたみ・関連カード。カードを描き直しても外れないよう、外側の枠で受け取る。
+  // toggle イベントは親へ伝わらないので、capture で受け取る。
+  els.studyCard.addEventListener("toggle", handleStudyToggleEvent, true);
+  els.studyCard.addEventListener("click", handleStudyCardClick);
+  els.cardBackPreviewPanel?.addEventListener("toggle", handlePreviewToggleEvent, true);
+  els.cardBackPreviewPanel?.addEventListener("click", handlePreviewClick);
+  els.fixCardLinksButton?.addEventListener("click", fixCardLinksToIds);
+  els.copyCardLinkButton?.addEventListener("click", copyCurrentCardLinkNotation);
+  window.addEventListener("hashchange", handleCardDeepLink);
 
   els.scheduleCustomDate.addEventListener("click", () => {
     if (!currentStudyCardId || !els.customDateTime.value) return;
@@ -272,6 +315,7 @@ function bindEvents() {
     resetCloudSyncMarkers();
     state = createDefaultState();
     currentStudyCardId = null;
+    studyLinkHistory = [];
     ensureInitialCards();
     renderAll();
   });
@@ -526,6 +570,12 @@ function renderAll() {
   renderStudy();
   renderCardList();
   renderSettings();
+  // 開こうとしたカード（#card=...）が同期で届いたら、ここで開く。
+  if (pendingDeepLinkCardId && getActiveCard(pendingDeepLinkCardId)) {
+    const id = pendingDeepLinkCardId;
+    pendingDeepLinkCardId = "";
+    openLinkedCard(id);
+  }
 }
 
 function persistAndRender() {
@@ -568,12 +618,23 @@ function renderIntervals() {
 
 function renderStudy() {
   if (els.shuffleToggle) els.shuffleToggle.checked = Boolean(state.settings.shuffle);
-  const current = getCard(currentStudyCardId);
+  captureLiveToggleState(els.studyCard, studyToggleState.open, (root) => root.dataset.cardId === studyToggleState.cardId);
+  let current = getCard(currentStudyCardId);
+  // 関連カードを見ている間にそのカードが消えた（削除・同期）ときは、元のカードに戻る。
+  if ((!current || current.status !== "active") && studyLinkHistory.length > 0 && restoreLinkHistoryEntry()) {
+    current = getCard(currentStudyCardId);
+  }
   const queue = getStudyQueue(false);
   const card = current && current.status === "active" ? current : pickNextCard(queue);
   currentStudyCardId = card ? card.id : null;
+  if (!card) studyLinkHistory = [];
+  // 別のカードに移ったら、折りたたみは閉じた状態から始める。
+  if (studyToggleState.cardId !== currentStudyCardId) {
+    studyToggleState = { cardId: currentStudyCardId, open: new Set() };
+  }
   saveStudySession();
 
+  els.studyCard.dataset.cardId = card ? card.id : "";
   if (!card) {
     els.studyCard.innerHTML = `
       <div class="empty-state">
@@ -587,10 +648,15 @@ function renderStudy() {
   }
 
   const prompt = escapeHtml(card.front);
-  const answer = renderRichText(card.back);
+  const answer = renderRichText(card.back, { openToggles: studyToggleState.open });
   const dueLabel = isDue(card) ? "復習対象" : `予定: ${formatRelative(card.dueAt)}`;
+  const hasToggles = answer.includes('class="rich-toggle"');
+  const answerLabel = hasToggles
+    ? `<div class="answer-head"><span class="answer-label">答え</span>${renderToggleToolsHtml()}</div>`
+    : `<span class="answer-label">答え</span>`;
 
   els.studyCard.innerHTML = `
+    ${renderLinkBackBarHtml()}
     <div class="study-meta">
       <span>${escapeHtml(card.deck)}</span>
       <span>${dueLabel}</span>
@@ -598,7 +664,7 @@ function renderStudy() {
     <div class="prompt-text">${prompt}</div>
     <button class="primary-button" id="showAnswerButton">${answerVisible ? "答えを隠す" : "答えを見る"}</button>
     <div class="answer-box ${answerVisible ? "is-visible" : ""}">
-      <span class="answer-label">答え</span>
+      ${answerLabel}
       <div class="answer-text">${answer}</div>
     </div>
   `;
@@ -612,12 +678,23 @@ function renderStudy() {
 
 // 学習中のカードと「答え表示中」の状態を端末に保存する。
 // iOSが数分でページを再読み込みしても、開いていた答えを復元できるようにするため。
+// v44〜: 開いている折りたたみと、関連カードをたどった履歴も保存する（v43以前の端末は読み飛ばす）。
 function saveStudySession() {
   try {
     if (currentStudyCardId) {
+      const openToggles = studyToggleState.cardId === currentStudyCardId ? [...studyToggleState.open] : [];
       localStorage.setItem(
         STUDY_SESSION_KEY,
-        JSON.stringify({ cardId: currentStudyCardId, answerVisible })
+        JSON.stringify({
+          cardId: currentStudyCardId,
+          answerVisible,
+          openToggles,
+          linkHistory: studyLinkHistory.map((entry) => ({
+            cardId: entry.cardId,
+            answerVisible: entry.answerVisible,
+            openToggles: entry.openToggles
+          }))
+        })
       );
     } else {
       localStorage.removeItem(STUDY_SESSION_KEY);
@@ -635,8 +712,403 @@ function restoreStudySession() {
     if (!card) return;
     currentStudyCardId = card.id;
     answerVisible = Boolean(parsed.answerVisible);
+    studyToggleState = { cardId: card.id, open: new Set(normalizeToggleKeyList(parsed.openToggles)) };
+    studyLinkHistory = (Array.isArray(parsed.linkHistory) ? parsed.linkHistory : [])
+      .filter((entry) => entry && typeof entry.cardId === "string" && CARD_LINK_ID_PATTERN.test(entry.cardId))
+      .slice(-CARD_LINK_HISTORY_LIMIT)
+      .map((entry) => ({
+        cardId: entry.cardId,
+        answerVisible: Boolean(entry.answerVisible),
+        openToggles: normalizeToggleKeyList(entry.openToggles),
+        scrollY: 0
+      }));
   } catch {
     // 復元に失敗しても通常の初期表示にフォールバックするだけ。
+  }
+}
+
+function normalizeToggleKeyList(value) {
+  return (Array.isArray(value) ? value : [])
+    .filter((key) => typeof key === "string" && key.length <= 500)
+    .slice(0, 200);
+}
+
+// ---- 折りたたみの操作（v44〜） ----
+
+function renderToggleToolsHtml() {
+  return `<div class="toggle-tools"><button class="ghost-button toggle-tool" type="button" data-toggle-all="open">すべて開く</button><button class="ghost-button toggle-tool" type="button" data-toggle-all="close">すべて閉じる</button></div>`;
+}
+
+function setAllToggles(container, open) {
+  container?.querySelectorAll("details.rich-toggle").forEach((details) => {
+    details.open = open;
+  });
+}
+
+// 描き直す直前に、画面上の開閉をそのまま記録する（押した直後に同期で描き直されても、押した結果を失わない）。
+// belongs(root) が false のとき（画面に出ているのが別のカード）は何もしない。
+function captureLiveToggleState(root, openSet, belongs) {
+  if (!root || !openSet || !belongs(root)) return;
+  root.querySelectorAll("details.rich-toggle[data-toggle-key]").forEach((details) => {
+    if (details.open) openSet.add(details.dataset.toggleKey);
+    else openSet.delete(details.dataset.toggleKey);
+  });
+}
+
+function handleStudyToggleEvent(event) {
+  const details = event.target;
+  if (!(details instanceof HTMLElement) || !details.matches("details.rich-toggle")) return;
+  const key = details.dataset.toggleKey;
+  if (!key) return;
+  if (studyToggleState.cardId !== currentStudyCardId) {
+    studyToggleState = { cardId: currentStudyCardId, open: new Set() };
+  }
+  if (details.open) {
+    studyToggleState.open.add(key);
+    if (answerVisible) hydrateCardImages(details);
+  } else {
+    studyToggleState.open.delete(key);
+  }
+  saveStudySession();
+}
+
+function handlePreviewToggleEvent(event) {
+  const details = event.target;
+  if (!(details instanceof HTMLElement) || !details.matches("details.rich-toggle")) return;
+  const key = details.dataset.toggleKey;
+  if (!key) return;
+  if (details.open) {
+    previewToggleOpen.add(key);
+    hydrateCardImages(details);
+  } else {
+    previewToggleOpen.delete(key);
+  }
+}
+
+function handleStudyCardClick(event) {
+  const target = event.target instanceof Element ? event.target : null;
+  if (!target) return;
+  const toggleAll = target.closest("[data-toggle-all]");
+  if (toggleAll) {
+    setAllToggles(els.studyCard.querySelector(".answer-text"), toggleAll.dataset.toggleAll === "open");
+    return;
+  }
+  if (target.closest("[data-link-back]")) {
+    goBackFromLinkedCard();
+    return;
+  }
+  const link = target.closest(".card-link");
+  if (link && els.studyCard.contains(link)) {
+    event.preventDefault();
+    handleCardLinkClick(link, "study");
+  }
+}
+
+function handlePreviewClick(event) {
+  const target = event.target instanceof Element ? event.target : null;
+  if (!target) return;
+  const toggleAll = target.closest("[data-toggle-all]");
+  if (toggleAll) {
+    setAllToggles(els.cardBackPreview, toggleAll.dataset.toggleAll === "open");
+    return;
+  }
+  const link = target.closest(".card-link");
+  if (link && els.cardBackPreview.contains(link)) {
+    event.preventDefault();
+    handleCardLinkClick(link, "preview");
+  }
+}
+
+// ---- 関連カードへの移動と戻る（v44〜） ----
+// 移動しただけでは、復習の記録も次回の日時も変えない。
+
+function renderLinkBackBarHtml() {
+  if (studyLinkHistory.length === 0) return "";
+  const origin = getActiveCard(studyLinkHistory[studyLinkHistory.length - 1].cardId);
+  const originLabel = origin ? truncateText(origin.front, 28) : "元のカード";
+  return `<div class="link-back-bar"><button class="secondary-button link-back-button" type="button" data-link-back>← 戻る：${escapeHtml(originLabel)}</button><span class="link-back-note">関連カードを表示中（開いただけでは復習の記録は変わりません）</span></div>`;
+}
+
+function openLinkedCard(targetId) {
+  const target = getActiveCard(targetId);
+  if (!target) return false;
+  if (target.id === currentStudyCardId) {
+    if (currentRoute !== "study") setRoute("study");
+    showMessage("このカードです", "リンク先は、いま表示しているカードです。");
+    return true;
+  }
+  if (currentStudyCardId && getActiveCard(currentStudyCardId)) {
+    captureLiveToggleState(els.studyCard, studyToggleState.open, (root) => root.dataset.cardId === studyToggleState.cardId && studyToggleState.cardId === currentStudyCardId);
+    studyLinkHistory.push({
+      cardId: currentStudyCardId,
+      answerVisible,
+      openToggles: studyToggleState.cardId === currentStudyCardId ? [...studyToggleState.open] : [],
+      scrollY: window.scrollY || 0
+    });
+    if (studyLinkHistory.length > CARD_LINK_HISTORY_LIMIT) studyLinkHistory.shift();
+  }
+  currentStudyCardId = target.id;
+  answerVisible = false;
+  studyToggleState = { cardId: target.id, open: new Set() };
+  if (currentRoute !== "study") setRoute("study");
+  renderStudy();
+  els.studyCard.scrollIntoView?.({ block: "start" });
+  return true;
+}
+
+// 履歴の最後のカード（まだあるもの）に戻し、答えの表示・折りたたみの状態も戻す。戻せたら true。
+function restoreLinkHistoryEntry() {
+  while (studyLinkHistory.length > 0) {
+    const entry = studyLinkHistory.pop();
+    const card = getActiveCard(entry.cardId);
+    if (!card) continue;
+    currentStudyCardId = card.id;
+    answerVisible = Boolean(entry.answerVisible);
+    studyToggleState = { cardId: card.id, open: new Set(entry.openToggles || []) };
+    pendingStudyScrollY = Number(entry.scrollY) || 0;
+    return true;
+  }
+  return false;
+}
+
+function restoreStudyScroll() {
+  if (pendingStudyScrollY === null) return;
+  const y = pendingStudyScrollY;
+  pendingStudyScrollY = null;
+  window.requestAnimationFrame(() => window.scrollTo(0, y));
+}
+
+function goBackFromLinkedCard() {
+  restoreLinkHistoryEntry();
+  renderStudy();
+  restoreStudyScroll();
+}
+
+function handleCardLinkClick(button, context) {
+  const id = button.dataset.cardLinkId;
+  if (id) {
+    const card = getActiveCard(id);
+    if (!card) {
+      showMessage(
+        "リンク先のカードが見つかりません",
+        "削除されたか、まだこの端末に同期されていない可能性があります。同期のあとで、もう一度押してください。"
+      );
+      return;
+    }
+    if (context === "study") {
+      openLinkedCard(card.id);
+    } else {
+      showCardLinkDialog({
+        title: "リンク先のカード",
+        message: "IDで固定されたリンクです。問題文を変えても切れません。",
+        candidates: [card],
+        candidateAction: null
+      });
+    }
+    return;
+  }
+  const title = normalizeText(button.dataset.cardLinkTitle);
+  if (!title) return;
+  const exact = findCardsByTitle(title);
+  if (context === "study") {
+    if (exact.length === 1) {
+      openLinkedCard(exact[0].id);
+      return;
+    }
+    if (exact.length > 1) {
+      showCardLinkDialog({
+        title: "同じ問題文のカードが複数あります",
+        message: `「${truncateText(title, 60)}」に当てはまるカードが${exact.length}枚あります。開くカードを選んでください。`,
+        candidates: exact,
+        candidateAction: { label: "開く", run: (card) => openLinkedCard(card.id) }
+      });
+      return;
+    }
+    const similar = findSimilarCards(title, new Set([currentStudyCardId].filter(Boolean)));
+    showCardLinkDialog({
+      title: "このカードはまだありません（未作成）",
+      message: similar.length
+        ? `「${truncateText(title, 60)}」と完全に一致するカードはありません。近いカードがあれば開けます。新しく作る場合は、作成画面に問題文を下書きします（保存はしません）。`
+        : `「${truncateText(title, 60)}」はまだ作られていません。作成画面に問題文を下書きできます（保存はしません）。`,
+      candidates: similar,
+      candidateAction: { label: "開く", run: (card) => openLinkedCard(card.id) },
+      extraActions: [{ label: "作成画面に下書きする", primary: true, run: () => startDraftCardFromLink(title) }]
+    });
+    return;
+  }
+  // 編集プレビュー：移動はせず、リンク先を確かめてIDで固定できるようにする。
+  const fixAction = { label: "これにする（IDで固定）", run: (card) => fixSingleCardLink(title, card) };
+  if (exact.length === 1) {
+    showCardLinkDialog({
+      title: "リンク先のカード",
+      message: "問題文で探しています。IDで固定すると、問題文を変えても切れなくなります（保存を押すまで反映されません）。",
+      candidates: exact,
+      candidateAction: fixAction
+    });
+    return;
+  }
+  if (exact.length > 1) {
+    showCardLinkDialog({
+      title: "同じ問題文のカードが複数あります",
+      message: "どのカードにつなぐか選ぶと、そのカードのIDで固定します（保存を押すまで反映されません）。",
+      candidates: exact,
+      candidateAction: fixAction
+    });
+    return;
+  }
+  const similar = findSimilarCards(title, new Set([els.cardId?.value].filter(Boolean)));
+  showCardLinkDialog({
+    title: "このカードはまだありません（未作成）",
+    message: similar.length
+      ? "完全に一致するカードはありません。近いカードにつなぐ場合は選んでください（保存を押すまで反映されません）。"
+      : "完全に一致するカードも、近いカードもありません。このまま保存すると「未作成」と表示されます。",
+    candidates: similar,
+    candidateAction: fixAction
+  });
+}
+
+// 候補一覧のダイアログ。文字はすべて textContent で入れる（HTMLとしては解釈しない）。
+function showCardLinkDialog({ title, message, candidates = [], candidateAction = null, extraActions = [] }) {
+  const dialog = els.cardLinkDialog;
+  if (!dialog) {
+    showMessage(title, message);
+    return;
+  }
+  els.cardLinkDialogTitle.textContent = title;
+  els.cardLinkDialogMessage.textContent = message;
+  els.cardLinkCandidates.replaceChildren();
+  els.cardLinkDialogActions.replaceChildren();
+  const close = () => {
+    if (typeof dialog.close === "function" && dialog.open) dialog.close();
+    else dialog.removeAttribute("open");
+  };
+  candidates.forEach((card) => {
+    const item = document.createElement("li");
+    item.className = "card-link-candidate";
+    const text = document.createElement("div");
+    text.className = "card-link-candidate-text";
+    const front = document.createElement("strong");
+    front.textContent = truncateText(card.front, 120);
+    const meta = document.createElement("span");
+    meta.className = "card-link-candidate-meta";
+    meta.textContent = `${card.deck} ・ 次回 ${formatDateTime(card.dueAt)}`;
+    text.append(front, meta);
+    item.append(text);
+    if (candidateAction) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "secondary-button";
+      button.textContent = candidateAction.label;
+      button.addEventListener("click", () => {
+        close();
+        candidateAction.run(card);
+      });
+      item.append(button);
+    }
+    els.cardLinkCandidates.append(item);
+  });
+  els.cardLinkCandidates.hidden = candidates.length === 0;
+  extraActions.forEach((action) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = action.primary ? "primary-button" : "secondary-button";
+    button.textContent = action.label;
+    button.addEventListener("click", () => {
+      close();
+      action.run();
+    });
+    els.cardLinkDialogActions.append(button);
+  });
+  els.cardLinkDialogActions.hidden = extraActions.length === 0;
+  if (typeof dialog.showModal === "function") {
+    if (!dialog.open) dialog.showModal();
+  } else {
+    dialog.setAttribute("open", "");
+  }
+}
+
+// 未作成のカードを、作成画面に下書きする。保存はしない。書きかけがあれば確かめる。
+function startDraftCardFromLink(title) {
+  const hasDraft = Boolean(els.cardId.value || normalizeText(els.cardFront.value) || normalizeText(els.cardBack.value));
+  if (hasDraft && !window.confirm("作成画面に書きかけの内容があります。消して、この問題文の下書きに置き換えますか？")) return;
+  const originDeck = getActiveCard(currentStudyCardId)?.deck;
+  clearCardForm();
+  if (originDeck && hasDeck(originDeck)) els.cardDeck.value = originDeck;
+  els.cardFront.value = title;
+  setRoute("create");
+  els.cardBack.focus();
+}
+
+// 編集中の解説で、問題文が1枚だけに決まる [[card:...]] をIDつきの記法にする。保存はしない。
+function fixCardLinksToIds() {
+  const text = els.cardBack.value;
+  let fixed = 0;
+  let ambiguous = 0;
+  let missing = 0;
+  const next = text.replace(/\[\[card:([^\[\]\n]{1,200})\]\]/g, (match, rawTitle) => {
+    const title = normalizeText(rawTitle);
+    const matches = findCardsByTitle(title);
+    if (matches.length === 1) {
+      fixed += 1;
+      return `[[card-id:${matches[0].id}|${sanitizeCardLinkLabel(title)}]]`;
+    }
+    if (matches.length > 1) ambiguous += 1;
+    else missing += 1;
+    return match;
+  });
+  if (next !== text) {
+    els.cardBack.value = next;
+    updateCardBackPreview();
+  }
+  const notes = [`${fixed}件をIDで固定しました。`];
+  if (ambiguous) notes.push(`同じ問題文のカードが複数あるもの${ambiguous}件は、プレビューのリンクを押して選んでください。`);
+  if (missing) notes.push(`まだないカード${missing}件は、そのままです。`);
+  notes.push("「保存」を押すまでカードには反映されません。");
+  showMessage("関連カードのリンク", notes.join(""));
+}
+
+function fixSingleCardLink(title, card) {
+  const key = normalizeText(title);
+  const next = els.cardBack.value.replace(/\[\[card:([^\[\]\n]{1,200})\]\]/g, (match, rawTitle) =>
+    normalizeText(rawTitle) === key ? `[[card-id:${card.id}|${sanitizeCardLinkLabel(key)}]]` : match
+  );
+  if (next !== els.cardBack.value) {
+    els.cardBack.value = next;
+    updateCardBackPreview();
+  }
+}
+
+// 編集中のカードを、ほかのカードから指すための記法をコピーする。
+async function copyCurrentCardLinkNotation() {
+  const card = getActiveCard(els.cardId.value);
+  if (!card) return;
+  const notation = `[[card-id:${card.id}|${sanitizeCardLinkLabel(card.front)}]]`;
+  try {
+    await navigator.clipboard.writeText(notation);
+    showMessage("コピーしました", `ほかのカードの解説に貼ると、このカードへのリンクになります。\n${notation}`);
+  } catch {
+    showMessage("コピーできませんでした", `次の文字を選んでコピーしてください。\n${notation}`);
+  }
+}
+
+// アプリ内リンク：https://…/recallforge/#card=カードID で、そのカードを学習画面に開く。
+// まだこの端末にないカード（同期前）は、届いたときに開く。
+function handleCardDeepLink() {
+  const match = String(window.location.hash || "").match(/^#card=([A-Za-z0-9_-]{1,80})$/);
+  if (!match) return;
+  try {
+    window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
+  } catch {
+    // 書き換えられなくても、開く動作には影響しない。
+  }
+  if (!openLinkedCard(match[1])) {
+    pendingDeepLinkCardId = match[1];
+    showMessage(
+      "カードがまだありません",
+      hasSyncKey()
+        ? "このカードはまだこの端末にありません。同期で届いたら開きます。"
+        : "このカードはこの端末にありません。同期キーを入れると、ほかの端末で作ったカードも開けます。"
+    );
   }
 }
 
@@ -858,6 +1330,13 @@ function scheduleCurrentCard(minutes, label) {
     intervalMinutes: minutes,
     reviewedAt: new Date(now).toISOString()
   });
+  // v44〜: 関連カードを開いて復習したときは、記録したあと元のカードに戻る。
+  if (studyLinkHistory.length > 0 && restoreLinkHistoryEntry()) {
+    saveState();
+    renderAll();
+    restoreStudyScroll();
+    return;
+  }
   currentStudyCardId = null;
   answerVisible = false;
   saveState();
@@ -955,6 +1434,8 @@ function fillCardForm(card) {
   els.cardBack.value = card.back;
   els.cardTags.value = card.tags.join(", ");
   els.editNote.value = "";
+  previewToggleOpen = new Set();
+  previewToggleGeneration += 1;
   updateCardBackPreview();
 }
 
@@ -965,6 +1446,8 @@ function clearCardForm() {
   els.cardBack.value = "";
   els.cardTags.value = DEFAULT_CARD_TAGS.join(", ");
   els.editNote.value = "";
+  previewToggleOpen = new Set();
+  previewToggleGeneration += 1;
   updateCardBackPreview();
 }
 
@@ -1101,14 +1584,30 @@ function updateCardBackPreview() {
     saveState();
   }
   const value = els.cardBack?.value || "";
+  updateCardLinkActions(value);
   if (!hasBackPreviewContent(value)) {
     els.cardBackPreviewPanel.hidden = true;
     els.cardBackPreview.innerHTML = "";
+    if (els.previewToggleTools) els.previewToggleTools.hidden = true;
     return;
   }
-  els.cardBackPreview.innerHTML = renderRichText(value);
+  // v44〜: 入力のたびに描き直しても、開いた折りたたみは開いたままにする。
+  captureLiveToggleState(els.cardBackPreview, previewToggleOpen, (root) => root.dataset.toggleGeneration === String(previewToggleGeneration));
+  const html = renderRichText(value, { openToggles: previewToggleOpen });
+  els.cardBackPreview.innerHTML = html;
+  els.cardBackPreview.dataset.toggleGeneration = String(previewToggleGeneration);
+  if (els.previewToggleTools) els.previewToggleTools.hidden = !html.includes('class="rich-toggle"');
   hydrateCardImages(els.cardBackPreview);
   els.cardBackPreviewPanel.hidden = false;
+}
+
+// 編集画面の「関連カードのリンクをIDで固定」「このカードへのリンク記法をコピー」の表示を切り替える。
+function updateCardLinkActions(value) {
+  if (els.fixCardLinksButton) els.fixCardLinksButton.hidden = !/\[\[card:[^\[\]\n]/.test(String(value || ""));
+  if (els.copyCardLinkButton) els.copyCardLinkButton.hidden = !getActiveCard(els.cardId?.value);
+  if (els.cardLinkActions) {
+    els.cardLinkActions.hidden = Boolean(els.fixCardLinksButton?.hidden && els.copyCardLinkButton?.hidden);
+  }
 }
 
 function hasBackPreviewContent(value) {
@@ -1131,7 +1630,11 @@ function hasBackPreviewContent(value) {
     /`[^`\n]+`/.test(text) ||
     // リンク・参照リンク定義
     /\[[^\]\n]+]\((?:https?:)/.test(text) ||
-    /(^|\n)\s*\[[^\]\n]+]:\s*<?https?:/.test(text)
+    /(^|\n)\s*\[[^\]\n]+]:\s*<?https?:/.test(text) ||
+    // v44〜: 折りたたみ・意味付き強調・関連カード
+    /(^|\n)\s*:::(?:toggle|endtoggle)/.test(text) ||
+    /:(?:key|warn|note)\[/.test(text) ||
+    /\[\[card(?:-id)?:/.test(text)
   );
 }
 
@@ -1593,9 +2096,138 @@ function parseCsv(text) {
   return rows;
 }
 
-function renderRichText(value) {
+// 裏面の本文をHTMLにする。
+// v44〜: まず :::toggle 〜 :::endtoggle の入れ子（折りたたみ）を組み立て、その中身ごとに
+// これまでと同じ描画（画像・見出し・表・リストなど）をする。画像も折りたたみの中に収まる。
+// options.openToggles: 開いておく折りたたみのキー（Set）。
+function renderRichText(value, options = {}) {
   const text = String(value || "");
   const references = collectReferenceLinks(text);
+  const openToggles = options.openToggles instanceof Set ? options.openToggles : null;
+  renderCardIndexDepth += 1;
+  try {
+    const tree = parseToggleTree(text);
+    const html = renderToggleChildren(tree.children, { references, openToggles }, "");
+    if (!html) return "";
+    return `<div class="rich-body">${html}</div>`;
+  } finally {
+    renderCardIndexDepth -= 1;
+    if (renderCardIndexDepth === 0) renderCardIndexCache = null;
+  }
+}
+
+// 行を読み、折りたたみの入れ子を作る。コードブロックの中の記法は折りたたみとして扱わない。
+// 閉じていない開始記法・対応する開始のない終了記法・深すぎる入れ子は、あとで文字のまま表示する。
+function parseToggleTree(text) {
+  const lines = String(text || "").split("\n");
+  const root = { type: "root", children: [] };
+  const stack = [root];
+  let fenceClosing = null;
+  const pushText = (line) => {
+    const children = stack[stack.length - 1].children;
+    const last = children[children.length - 1];
+    if (last && last.type === "text") last.lines.push(line);
+    else children.push({ type: "text", lines: [line] });
+  };
+
+  lines.forEach((line) => {
+    const trimmed = line.trim();
+    if (fenceClosing) {
+      pushText(line);
+      if (fenceClosing.test(line)) fenceClosing = null;
+      return;
+    }
+    // renderTextBlock と同じ条件でコードブロックの始まりを見分ける
+    const fence = trimmed.match(/^(`{3,}|~{3,})/);
+    if (fence) {
+      fenceClosing = new RegExp(`^\\s*\\${fence[1][0]}{3,}\\s*$`);
+      pushText(line);
+      return;
+    }
+    const open = trimmed.match(TOGGLE_OPEN_PATTERN);
+    if (open) {
+      const node = {
+        type: "toggle",
+        title: normalizeText(open[1] || ""),
+        openLine: line,
+        closeLine: null,
+        children: [],
+        literal: stack.length > TOGGLE_MAX_DEPTH
+      };
+      stack[stack.length - 1].children.push(node);
+      stack.push(node);
+      return;
+    }
+    if (TOGGLE_CLOSE_PATTERN.test(trimmed)) {
+      if (stack.length > 1) {
+        stack.pop().closeLine = line;
+      } else {
+        pushText(line);
+      }
+      return;
+    }
+    pushText(line);
+  });
+  // 閉じられなかった折りたたみ
+  while (stack.length > 1) stack.pop().closeLine = null;
+  return root;
+}
+
+// 文字のまま表示する折りたたみ（閉じていない・深すぎる）をほどき、隣り合う本文をつなげる。
+function flattenToggleItems(children) {
+  const items = [];
+  const pushLines = (lines) => {
+    const last = items[items.length - 1];
+    if (last && last.type === "text") last.lines.push(...lines);
+    else items.push({ type: "text", lines: [...lines] });
+  };
+  children.forEach((child) => {
+    if (child.type === "text") {
+      pushLines(child.lines);
+      return;
+    }
+    if (child.literal || child.closeLine === null) {
+      pushLines([child.openLine]);
+      flattenToggleItems(child.children).forEach((item) => {
+        if (item.type === "text") pushLines(item.lines);
+        else items.push(item);
+      });
+      if (child.closeLine !== null) pushLines([child.closeLine]);
+      return;
+    }
+    items.push(child);
+  });
+  return items;
+}
+
+function renderToggleChildren(children, context, parentPath) {
+  let html = "";
+  let toggleIndex = 0;
+  flattenToggleItems(children).forEach((item) => {
+    if (item.type === "text") {
+      html += renderRichSegment(item.lines.join("\n"), context.references);
+      return;
+    }
+    const path = parentPath ? `${parentPath}.${toggleIndex}` : String(toggleIndex);
+    toggleIndex += 1;
+    html += renderToggleNode(item, context, path);
+  });
+  return html;
+}
+
+// 折りたたみ1つ。ネイティブの details/summary を使う（キーボード・読み上げにも対応）。
+// キーは「位置 + 見出し」。同じカードを描き直しても同じキーになるので、開閉の状態を保てる。
+function renderToggleNode(node, context, path) {
+  const key = `${path}|${node.title}`;
+  const open = context.openToggles?.has(key) ? " open" : "";
+  const title = node.title ? renderInlineMarkdown(node.title, context.references, { links: false }) : "詳細";
+  const body = renderToggleChildren(node.children, context, path);
+  return `<details class="rich-toggle" data-toggle-key="${escapeAttribute(key)}"${open}><summary class="rich-toggle-summary"><span class="rich-toggle-title">${title}</span></summary><div class="rich-toggle-body">${body}</div></details>`;
+}
+
+// 折りたたみの外側（または中身）の本文。v43までの renderRichText と同じ描画をする。
+function renderRichSegment(value, references = new Map()) {
+  const text = String(value || "");
   const pattern = /!\[([^\]\n]{0,80})\]\(((?:data:image\/(?:png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=]+)|(?:https?:\/\/[^\s)]+)|(?:recallforge-image:[A-Za-z0-9_-]+))\)/g;
   let cursor = 0;
   let html = "";
@@ -1625,8 +2257,7 @@ function renderRichText(value) {
   }
 
   html += renderTextBlock(text.slice(cursor), references);
-  if (!html) return "";
-  return `<div class="rich-body">${html}</div>`;
+  return html;
 }
 
 function resolveImageSource(value) {
@@ -1897,9 +2528,14 @@ function parseTableAlignment(value) {
   return "";
 }
 
-function renderInlineMarkdown(value, references = new Map()) {
+// 1行の中の記法（コード・太字・斜体・リンク）をHTMLにする。
+// v44〜: 意味付き強調 :key[] :warn[] :note[] と、関連カード [[card:問題文]] [[card-id:ID|表示名]] を追加。
+// options.links=false のとき（折りたたみの見出しなど）は、リンクを作らず文字だけにする。
+function renderInlineMarkdown(value, references = new Map(), options = {}) {
   const text = String(value || "");
-  const pattern = /`([^`\n]+)`|\*\*([^*\n]+?)\*\*|\*([^*\n]+?)\*|\[([^\]\n]{1,120})]\((https?:\/\/[^\s)]+)\)|\[([^\]\n]{1,120})]\[([^\]\n]{1,80})]|(https?:\/\/[^\s<>"']+)/g;
+  const allowLinks = options.links !== false;
+  const depth = Number(options.depth) || 0;
+  const pattern = /`([^`\n]+)`|\*\*([^*\n]+?)\*\*|\*([^*\n]+?)\*|\[([^\]\n]{1,120})]\((https?:\/\/[^\s)]+)\)|\[([^\]\n]{1,120})]\[([^\]\n]{1,80})]|(https?:\/\/[^\s<>"']+)|\[\[card:([^\[\]\n]{1,200})\]\]|\[\[card-id:([A-Za-z0-9_-]{1,80})(?:\|([^\[\]\n]{1,200}))?\]\]|:(key|warn|note)\[/g;
   let cursor = 0;
   let html = "";
   let match = pattern.exec(text);
@@ -1914,27 +2550,193 @@ function renderInlineMarkdown(value, references = new Map()) {
       html += `<em>${escapeHtml(match[3])}</em>`;
     } else if (match[4] && match[5]) {
       const href = normalizeReferenceUrl(match[5]);
-      html += href
+      html += href && allowLinks
         ? `<a class="reference-link" href="${escapeAttribute(href)}" target="_blank" rel="noopener noreferrer">${escapeHtml(match[4])}</a>`
-        : escapeHtml(match[0]);
+        : escapeHtml(href ? match[4] : match[0]);
     } else if (match[6] && match[7]) {
       const reference = references.get(normalizeReferenceId(match[7]));
       const title = reference?.title ? ` title="${escapeAttribute(reference.title)}"` : "";
-      html += reference?.url
+      html += reference?.url && allowLinks
         ? `<a class="reference-link" href="${escapeAttribute(reference.url)}" target="_blank" rel="noopener noreferrer"${title}>${escapeHtml(match[6])}</a>`
-        : escapeHtml(match[0]);
-    } else {
+        : escapeHtml(reference?.url ? match[6] : match[0]);
+    } else if (match[8]) {
       const { url, trailing } = splitTrailingUrlPunctuation(match[8]);
       const href = normalizeReferenceUrl(url);
-      html += href
+      html += href && allowLinks
         ? `<a class="reference-link" href="${escapeAttribute(href)}" target="_blank" rel="noopener noreferrer">${escapeHtml(url)}</a>${escapeHtml(trailing)}`
         : escapeHtml(match[0]);
+    } else if (match[9]) {
+      html += renderCardLinkByTitle(match[9], allowLinks);
+    } else if (match[10]) {
+      html += renderCardLinkById(match[10], match[11], allowLinks);
+    } else {
+      // :key[ の対になる ] を探す（中の [ ] の入れ子も数える）。見つからなければ文字のまま。
+      const innerStart = pattern.lastIndex;
+      const innerEnd = findSemanticMarkEnd(text, innerStart);
+      if (innerEnd > innerStart && depth < SEMANTIC_MARK_MAX_DEPTH) {
+        html += renderSemanticMark(match[12], text.slice(innerStart, innerEnd), references, { ...options, depth: depth + 1 });
+        pattern.lastIndex = innerEnd + 1;
+      } else {
+        html += escapeHtml(match[0]);
+      }
     }
     cursor = pattern.lastIndex;
     match = pattern.exec(text);
   }
 
   return html + escapeHtml(text.slice(cursor));
+}
+
+// 意味付き強調の閉じ ] の位置。改行・長すぎる・閉じていないときは -1。
+function findSemanticMarkEnd(text, start) {
+  let depth = 1;
+  const limit = Math.min(text.length, start + SEMANTIC_MARK_MAX_LENGTH);
+  for (let index = start; index < limit; index += 1) {
+    const char = text[index];
+    if (char === "\n") return -1;
+    if (char === "[") depth += 1;
+    if (char === "]") {
+      depth -= 1;
+      if (depth === 0) return index;
+    }
+  }
+  return -1;
+}
+
+// :key[重要語] → 太字＋蛍光ペン、:warn[注意] → ⚠と赤系、:note[補足] → ℹと青系。
+// 色だけに頼らないよう、太字・記号・読み上げ用の言葉も付ける。
+function renderSemanticMark(type, inner, references, options) {
+  const content = renderInlineMarkdown(inner, references, options);
+  if (type === "warn") {
+    return `<strong class="rich-mark rich-mark--warn"><span class="rich-mark-icon" aria-hidden="true">⚠&#xFE0E;&#x2060;</span><span class="rich-sr-only">注意：</span>${content}</strong>`;
+  }
+  if (type === "note") {
+    return `<span class="rich-mark rich-mark--note"><span class="rich-mark-icon" aria-hidden="true">ℹ&#xFE0E;&#x2060;</span><span class="rich-sr-only">補足：</span>${content}</span>`;
+  }
+  return `<strong class="rich-mark rich-mark--key">${content}</strong>`;
+}
+
+// ---- 関連カード（v44〜） ----
+
+// 問題文を比べるための正規化：全角・半角（NFKC）、空白・改行の有無、英字の大小をそろえる。
+function normalizeCardTitle(value) {
+  return String(value || "")
+    .normalize("NFKC")
+    .replace(/\s+/g, "")
+    .toLocaleLowerCase("ja-JP");
+}
+
+function buildCardTitleIndex(cards) {
+  const index = new Map();
+  (Array.isArray(cards) ? cards : []).forEach((card) => {
+    if (!card || card.status !== "active") return;
+    const key = normalizeCardTitle(card.front);
+    if (!key) return;
+    if (!index.has(key)) index.set(key, []);
+    index.get(key).push(card);
+  });
+  return index;
+}
+
+// 描画中は1回だけ索引を作り、使い回す。
+function getCardTitleIndex() {
+  if (renderCardIndexDepth > 0) {
+    if (!renderCardIndexCache) renderCardIndexCache = buildCardTitleIndex(state?.cards);
+    return renderCardIndexCache;
+  }
+  return buildCardTitleIndex(state?.cards);
+}
+
+function getActiveCard(id) {
+  if (!id || typeof id !== "string") return null;
+  const card = getCard(id);
+  return card && card.status === "active" ? card : null;
+}
+
+// 正規化した問題文が完全に一致する、削除されていないカード。
+function findCardsByTitle(title) {
+  const key = normalizeCardTitle(title);
+  if (!key) return [];
+  return [...(getCardTitleIndex().get(key) || [])];
+}
+
+// 完全一致がないときの「近いカード」。文字の2文字組の重なり（Dice係数）と、部分一致で選ぶ。
+// あくまで候補として見せるだけで、自動ではリンク先を決めない。
+function findSimilarCards(title, excludeIds = new Set()) {
+  const query = normalizeCardTitle(title);
+  if (!query) return [];
+  const queryGrams = getCharBigrams(query);
+  return getActiveCards()
+    .filter((card) => !excludeIds.has(card.id))
+    .map((card) => {
+      const key = normalizeCardTitle(card.front);
+      if (!key) return null;
+      let score = diceCoefficient(queryGrams, getCharBigrams(key));
+      if (key.length >= 4 && query.length >= 4 && (key.includes(query) || query.includes(key))) score = Math.max(score, 0.75);
+      return score >= 0.45 ? { card, score } : null;
+    })
+    .filter(Boolean)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, CARD_LINK_CANDIDATE_LIMIT)
+    .map((entry) => entry.card);
+}
+
+function getCharBigrams(text) {
+  const grams = new Map();
+  const chars = [...text];
+  if (chars.length === 1) grams.set(chars[0], 1);
+  for (let index = 0; index < chars.length - 1; index += 1) {
+    const gram = chars[index] + chars[index + 1];
+    grams.set(gram, (grams.get(gram) || 0) + 1);
+  }
+  return grams;
+}
+
+function diceCoefficient(a, b) {
+  let total = 0;
+  let overlap = 0;
+  a.forEach((count) => (total += count));
+  b.forEach((count) => (total += count));
+  a.forEach((count, gram) => (overlap += Math.min(count, b.get(gram) || 0)));
+  return total ? (2 * overlap) / total : 0;
+}
+
+function truncateText(value, max) {
+  const text = normalizeText(value).replace(/\s+/g, " ");
+  return text.length > max ? `${text.slice(0, max)}…` : text;
+}
+
+// リンク記法の表示名に使えない文字（[ ] | 改行）を除く。
+function sanitizeCardLinkLabel(value) {
+  return truncateText(String(value || "").replace(/[\[\]|]/g, " "), 80);
+}
+
+// [[card:問題文]]。押したときに、その時点のカードから探し直す（表示は描画時点の状態）。
+function renderCardLinkByTitle(rawTitle, allowLinks) {
+  const title = normalizeText(rawTitle);
+  if (!allowLinks) return escapeHtml(title);
+  const count = findCardsByTitle(title).length;
+  const status = count === 1 ? "resolved" : count > 1 ? "ambiguous" : "missing";
+  const note = status === "ambiguous" ? `候補${count}件` : status === "missing" ? "未作成" : "";
+  return renderCardLinkButton({ status, label: title, note, attrs: `data-card-link-title="${escapeAttribute(title)}"` });
+}
+
+// [[card-id:ID|表示名]]。問題文を変えてもリンクが切れない。
+function renderCardLinkById(id, rawLabel, allowLinks) {
+  const card = getActiveCard(id);
+  const label = normalizeText(rawLabel) || (card ? truncateText(card.front, 60) : "関連カード");
+  if (!allowLinks) return escapeHtml(label);
+  return renderCardLinkButton({
+    status: card ? "resolved" : "unresolved",
+    label,
+    note: card ? "" : "この端末にありません",
+    attrs: `data-card-link-id="${escapeAttribute(id)}" data-card-link-label="${escapeAttribute(label)}"`
+  });
+}
+
+function renderCardLinkButton({ status, label, note, attrs }) {
+  const noteHtml = note ? `<span class="card-link-note">（${escapeHtml(note)}）</span>` : "";
+  return `<button type="button" class="card-link card-link--${status}" ${attrs}><span class="card-link-icon" aria-hidden="true">↪&#xFE0E;</span><span class="card-link-label">${escapeHtml(label)}</span>${noteHtml}</button>`;
 }
 
 function collectReferenceLinks(value) {
@@ -1985,7 +2787,7 @@ function splitTrailingUrlPunctuation(value) {
 }
 
 function getBackPreview(value) {
-  const text = String(value || "")
+  const text = stripCardNotation(value)
     .replace(/!\[[^\]]*]\((?:data:image\/[^)]+|https?:\/\/[^\s)]+|recallforge-image:[^)]+)\)/g, " [画像] ")
     .replace(/\[([^\]\n]{1,120})]\((https?:\/\/[^\s)]+)\)/g, "$1")
     .replace(/\[([^\]\n]{1,120})]\[[^\]\n]{1,80}]/g, "$1")
@@ -1994,6 +2796,20 @@ function getBackPreview(value) {
     .replace(/\|/g, " ");
   const normalized = normalizeText(text).replace(/\s+/g, " ");
   return normalized.length > 180 ? `${normalized.slice(0, 180)}...` : normalized;
+}
+
+// v44〜の記法を、一覧の要約や自動タグ用にふつうの文字へ戻す。
+// 折りたたみは見出しだけ、強調は中身だけを残す。関連カードは、一覧では表示名、自動タグでは取り除く
+// （リンク先の問題文の言葉で、このカードのタグが付かないように）。記法がない文章はそのまま返る。
+function stripCardNotation(value, { dropCardLinks = false } = {}) {
+  return String(value || "")
+    .replace(/^[ \t]*:::toggle(?:[ \t\u3000]+(.*))?[ \t]*$/gm, (_match, title) => title || "")
+    .replace(/^[ \t]*:::endtoggle[ \t]*$/gm, "")
+    .replace(/:(?:key|warn|note)\[([^\[\]\n]{1,400})\]/g, "$1")
+    .replace(/\[\[card:([^\[\]\n]{1,200})\]\]/g, (_match, title) => (dropCardLinks ? " " : title))
+    .replace(/\[\[card-id:[A-Za-z0-9_-]{1,80}(?:\|([^\[\]\n]{1,200}))?\]\]/g, (_match, label) =>
+      dropCardLinks ? " " : label || "関連カード"
+    );
 }
 
 function normalizeText(value) {
@@ -2108,7 +2924,7 @@ function detectKeywords(text) {
 
 // 問題・解説から自動タグ（科・疾・語）の配列を作る。
 function generateAutoTags(front, back) {
-  const text = `${normalizeText(front)}\n${normalizeText(back)}`;
+  const text = stripCardNotation(`${normalizeText(front)}\n${normalizeText(back)}`, { dropCardLinks: true });
   const specialties = detectSpecialties(text).slice(0, 2).map((s) => `${AUTO_TAG_PREFIX.specialty}${s}`);
   const diseases = detectDiseases(text).slice(0, 3).map((d) => `${AUTO_TAG_PREFIX.disease}${d}`);
   const keywords = detectKeywords(text).slice(0, 3).map((k) => `${AUTO_TAG_PREFIX.keyword}${k}`);
@@ -2320,9 +3136,13 @@ async function readImageDataUrlForTransfer(id, { allowCloud = true } = {}) {
 }
 
 // 枠だけ出した画像（data-image-id）を読み込んで表示する。
+// v44〜: 閉じた折りたたみの中の画像は、開いたときに読み込む。
 function hydrateCardImages(root) {
   if (!root) return;
   root.querySelectorAll("img.answer-image[data-image-id]:not([src])").forEach((img) => {
+    if (isInsideClosedToggle(img, root)) return;
+    if (img.dataset.imageLoading === "1") return;
+    img.dataset.imageLoading = "1";
     const id = img.dataset.imageId;
     loadCardImageDataUrl(id)
       .then((dataUrl) => {
@@ -2338,6 +3158,15 @@ function hydrateCardImages(root) {
         if (img.isConnected) showCardImageUnavailable(img);
       });
   });
+}
+
+function isInsideClosedToggle(element, root) {
+  let node = element.parentElement;
+  while (node && node !== root) {
+    if (node.tagName === "DETAILS" && !node.open) return true;
+    node = node.parentElement;
+  }
+  return false;
 }
 
 function showCardImageUnavailable(img) {
