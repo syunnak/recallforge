@@ -116,9 +116,6 @@ function bindElements() {
     menuCloseButton: document.getElementById("menuCloseButton"),
     menuScrim: document.getElementById("menuScrim"),
     studyView: document.getElementById("view-study"),
-    studyScaleDown: document.getElementById("studyScaleDown"),
-    studyScaleReset: document.getElementById("studyScaleReset"),
-    studyScaleUp: document.getElementById("studyScaleUp"),
     dueCount: document.getElementById("dueCount"),
     totalCount: document.getElementById("totalCount"),
     nextDue: document.getElementById("nextDue"),
@@ -543,26 +540,12 @@ function initStudyScale() {
     // 読めない環境では100%で始める。
   }
   applyStudyScale(saved);
-  els.studyScaleDown.addEventListener("click", () => changeStudyScale(-0.1));
-  els.studyScaleUp.addEventListener("click", () => changeStudyScale(0.1));
-  els.studyScaleReset.addEventListener("click", () => {
-    applyStudyScale(1);
-    saveStudyScale();
-  });
   bindStudyPinch(els.studyView);
 }
 
 function applyStudyScale(value) {
   studyScale = Math.round(Math.min(1, Math.max(STUDY_SCALE_MIN, value)) * 100) / 100;
   els.studyView.style.setProperty("--study-scale", String(studyScale));
-  els.studyScaleReset.textContent = `${Math.round(studyScale * 100)}%`;
-  els.studyScaleDown.disabled = studyScale <= STUDY_SCALE_MIN;
-  els.studyScaleUp.disabled = studyScale >= 1;
-}
-
-function changeStudyScale(step) {
-  applyStudyScale(studyScale + step);
-  saveStudyScale();
 }
 
 function saveStudyScale() {

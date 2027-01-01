@@ -1105,8 +1105,7 @@ dialog p {
    条件は main.js の TABLET_LAYOUT_QUERY と合わせる（min-height は横向きの iPhone を除くため） ---- */
 .menu-toggle,
 .menu-close,
-.menu-scrim,
-.study-scale {
+.menu-scrim {
   display: none;
 }
 
@@ -1206,28 +1205,8 @@ dialog p {
     text-align: left;
   }
 
-  .study-scale {
-    display: grid;
-    gap: 8px;
-    margin-top: auto;
-  }
-
-  .study-scale-row {
-    display: grid;
-    grid-template-columns: 1fr 1.2fr 1fr;
-    gap: 8px;
-  }
-
-  .study-scale-row button {
-    min-height: 44px;
-  }
-
-  .study-scale-row button:disabled {
-    opacity: 0.4;
-  }
-
   .stats-panel {
-    margin-top: 0;
+    margin-top: auto;
   }
 
   /* 作成・一覧・設定の画面は、見出しを三本線の右に置く */
