@@ -109,6 +109,9 @@ function bindElements() {
     navTabs: document.querySelectorAll(".nav-tab"),
     routeButtons: document.querySelectorAll("[data-route-button]"),
     views: document.querySelectorAll(".view"),
+    menuToggleButton: document.getElementById("menuToggleButton"),
+    menuCloseButton: document.getElementById("menuCloseButton"),
+    menuScrim: document.getElementById("menuScrim"),
     dueCount: document.getElementById("dueCount"),
     totalCount: document.getElementById("totalCount"),
     nextDue: document.getElementById("nextDue"),
@@ -168,7 +171,17 @@ function bindElements() {
 
 function bindEvents() {
   els.navTabs.forEach((button) => {
-    button.addEventListener("click", () => setRoute(button.dataset.route));
+    button.addEventListener("click", () => {
+      setRoute(button.dataset.route);
+      setMenuOpen(false);
+    });
+  });
+
+  els.menuToggleButton.addEventListener("click", () => setMenuOpen(true));
+  els.menuCloseButton.addEventListener("click", () => setMenuOpen(false));
+  els.menuScrim.addEventListener("click", () => setMenuOpen(false));
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") setMenuOpen(false);
   });
 
   els.routeButtons.forEach((button) => {
@@ -179,6 +192,7 @@ function bindEvents() {
     currentStudyCardId = null;
     answerVisible = false;
     renderStudy();
+    scrollToTopOnTablet();
   });
 
   els.practiceAnyButton.addEventListener("click", () => {
@@ -187,6 +201,7 @@ function bindEvents() {
       currentStudyCardId = card.id;
       answerVisible = false;
       renderStudy();
+      scrollToTopOnTablet();
     }
   });
 
@@ -198,6 +213,7 @@ function bindEvents() {
     currentStudyCardId = null;
     answerVisible = false;
     renderStudy();
+    scrollToTopOnTablet();
   });
 
   els.scheduleCustomDate.addEventListener("click", () => {
@@ -232,6 +248,7 @@ function bindEvents() {
     if (!card) return;
     if (!window.confirm("このカードを削除しますか？")) return;
     deleteCard(card.id);
+    scrollToTopOnTablet();
   });
 
   els.newCardButton.addEventListener("click", () => {
@@ -509,7 +526,24 @@ function makeCard(input) {
   };
 }
 
+// v45〜: iPad mini などのタブレット幅で、問題と答えを大きく見せる配置（styles.css の同じ条件と合わせる）。
+const TABLET_LAYOUT_QUERY = "(min-width: 681px) and (max-width: 1180px) and (min-height: 500px)";
+
+function setMenuOpen(open) {
+  const wasOpen = document.body.classList.contains("is-menu-open");
+  if (wasOpen === open) return;
+  document.body.classList.toggle("is-menu-open", open);
+  els.menuToggleButton.setAttribute("aria-expanded", String(open));
+  (open ? els.menuCloseButton : els.menuToggleButton).focus({ preventScroll: true });
+}
+
+// 操作ボタンが画面の一番下にあるので、次のカードや別の画面に移ったら先頭から見せる。
+function scrollToTopOnTablet() {
+  if (window.matchMedia?.(TABLET_LAYOUT_QUERY)?.matches) window.scrollTo(0, 0);
+}
+
 function setRoute(route) {
+  if (route !== currentRoute) scrollToTopOnTablet();
   currentRoute = route;
   els.navTabs.forEach((button) => button.classList.toggle("is-active", button.dataset.route === route));
   els.views.forEach((view) => view.classList.toggle("is-active", view.id === `view-${route}`));
@@ -862,6 +896,7 @@ function scheduleCurrentCard(minutes, label) {
   answerVisible = false;
   saveState();
   renderAll();
+  scrollToTopOnTablet();
 }
 
 function saveCardFromForm(event) {
