@@ -1105,7 +1105,8 @@ dialog p {
    条件は main.js の TABLET_LAYOUT_QUERY と合わせる（min-height は横向きの iPhone を除くため） ---- */
 .menu-toggle,
 .menu-close,
-.menu-scrim {
+.menu-scrim,
+.study-scale {
   display: none;
 }
 
@@ -1205,8 +1206,28 @@ dialog p {
     text-align: left;
   }
 
-  .stats-panel {
+  .study-scale {
+    display: grid;
+    gap: 8px;
     margin-top: auto;
+  }
+
+  .study-scale-row {
+    display: grid;
+    grid-template-columns: 1fr 1.2fr 1fr;
+    gap: 8px;
+  }
+
+  .study-scale-row button {
+    min-height: 44px;
+  }
+
+  .study-scale-row button:disabled {
+    opacity: 0.4;
+  }
+
+  .stats-panel {
+    margin-top: 0;
   }
 
   /* 作成・一覧・設定の画面は、見出しを三本線の右に置く */
@@ -1218,6 +1239,7 @@ dialog p {
   }
 
   /* 学習画面：問題と答え → 次に出す間隔など → デッキの選択 の順 */
+  /* --study-scale は2本指の縮小で変わる（0.5〜1。main.js の applyStudyScale） */
   #view-study.is-active {
     display: flex;
     flex-direction: column;
@@ -1257,8 +1279,10 @@ dialog p {
   }
 
   .study-card {
-    min-height: calc(100vh - var(--tablet-gap) * 2 - env(safe-area-inset-top) - env(safe-area-inset-bottom));
-    min-height: calc(100dvh - var(--tablet-gap) * 2 - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+    justify-self: center;
+    width: calc(100% * var(--study-scale, 1));
+    min-height: calc((100vh - var(--tablet-gap) * 2 - env(safe-area-inset-top) - env(safe-area-inset-bottom)) * var(--study-scale, 1));
+    min-height: calc((100dvh - var(--tablet-gap) * 2 - env(safe-area-inset-top) - env(safe-area-inset-bottom)) * var(--study-scale, 1));
     padding: 8px 32px 32px;
   }
 
@@ -1273,7 +1297,7 @@ dialog p {
 
   .prompt-text {
     margin: 20px 0 24px;
-    font-size: clamp(2.1rem, 4vw, 2.7rem);
+    font-size: calc(clamp(2.1rem, 4vw, 2.7rem) * var(--study-scale, 1));
     line-height: 1.5;
   }
 
@@ -1290,7 +1314,7 @@ dialog p {
   }
 
   .study-card .answer-text {
-    font-size: 1.4rem;
+    font-size: calc(1.4rem * var(--study-scale, 1));
   }
 
   .study-card .answer-text .rich-h1 {
@@ -1313,15 +1337,26 @@ dialog p {
 
   .study-card .answer-table,
   .study-card .rich-code {
-    font-size: 1.15rem;
+    font-size: calc(1.15rem * var(--study-scale, 1));
+  }
+
+  .study-card .answer-table {
+    min-width: calc(760px * var(--study-scale, 1));
+  }
+
+  .study-card .answer-table th,
+  .study-card .answer-table td {
+    min-width: calc(150px * var(--study-scale, 1));
   }
 
   .study-card .answer-image {
-    max-height: 85vh;
+    max-height: calc(85vh * var(--study-scale, 1));
   }
 
   /* 一番下の操作：間隔は横いっぱい、日時と分、修正と削除は2つずつ並べる */
   .review-panel {
+    justify-self: center;
+    width: max(calc(100% * var(--study-scale, 1)), min(100%, 680px));
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 18px;

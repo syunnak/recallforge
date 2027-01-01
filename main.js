@@ -1,5 +1,8 @@
 const STORAGE_KEY = "recallforge-state-v1";
 const STUDY_SESSION_KEY = "recallforge-study-session-v1";
+// v46〜: 学習画面の縮小の度合い（0.5〜1）。端末ごとの好みなので同期しない。
+const STUDY_SCALE_KEY = "recallforge-study-scale-v1";
+const STUDY_SCALE_MIN = 0.5;
 const BACKUP_LAST_AUTO_KEY = "recallforge-backup-last-auto-v1";
 const BACKUP_INTERVAL_MS = 24 * 60 * 60 * 1000;
 // ---- クラウド同期（v39〜：同期キー方式） ----
@@ -96,7 +99,7 @@ const els = {};
 document.addEventListener("DOMContentLoaded", () => {
   bindElements();
   bindEvents();
-  ensureInitialCards();
+  initStudyScale();
   restoreStudySession();
   renderAll();
   initCloudSync();
@@ -112,6 +115,10 @@ function bindElements() {
     menuToggleButton: document.getElementById("menuToggleButton"),
     menuCloseButton: document.getElementById("menuCloseButton"),
     menuScrim: document.getElementById("menuScrim"),
+    studyView: document.getElementById("view-study"),
+    studyScaleDown: document.getElementById("studyScaleDown"),
+    studyScaleReset: document.getElementById("studyScaleReset"),
+    studyScaleUp: document.getElementById("studyScaleUp"),
     dueCount: document.getElementById("dueCount"),
     totalCount: document.getElementById("totalCount"),
     nextDue: document.getElementById("nextDue"),
@@ -289,7 +296,6 @@ function bindEvents() {
     resetCloudSyncMarkers();
     state = createDefaultState();
     currentStudyCardId = null;
-    ensureInitialCards();
     renderAll();
   });
   els.syncKeyForm.addEventListener("submit", connectSyncKey);
@@ -488,23 +494,6 @@ function createLocalPersistableState(input) {
   };
 }
 
-function ensureInitialCards() {
-  if (state.cards.length > 0) return;
-  const now = new Date().toISOString();
-  ensureDeckExists("Sample");
-  state.cards.push(
-    makeCard({
-      type: "basic",
-      deck: "Sample",
-      front: "RecallForgeでは復習間隔をどう指定できる？",
-      back: "5分、45分、6時間、任意の日時など、細かく再表示までの期間を指定できます。",
-      tags: ["sample"],
-      dueAt: now
-    })
-  );
-  saveState();
-}
-
 function makeCard(input) {
   const now = new Date().toISOString();
   const deck = ensureDeckExists(input.deck);
@@ -540,6 +529,99 @@ function setMenuOpen(open) {
 // 操作ボタンが画面の一番下にあるので、次のカードや別の画面に移ったら先頭から見せる。
 function scrollToTopOnTablet() {
   if (window.matchMedia?.(TABLET_LAYOUT_QUERY)?.matches) window.scrollTo(0, 0);
+}
+
+// ---- v46〜: 学習画面の縮小（タブレット幅だけ） ----
+// ブラウザの拡大は100%より小さくできないので、縮小は文字とカードの幅を変えて行う。100%より上の拡大はブラウザに任せる。
+let studyScale = 1;
+
+function initStudyScale() {
+  let saved = 1;
+  try {
+    saved = Number(localStorage.getItem(STUDY_SCALE_KEY)) || 1;
+  } catch {
+    // 読めない環境では100%で始める。
+  }
+  applyStudyScale(saved);
+  els.studyScaleDown.addEventListener("click", () => changeStudyScale(-0.1));
+  els.studyScaleUp.addEventListener("click", () => changeStudyScale(0.1));
+  els.studyScaleReset.addEventListener("click", () => {
+    applyStudyScale(1);
+    saveStudyScale();
+  });
+  bindStudyPinch(els.studyView);
+}
+
+function applyStudyScale(value) {
+  studyScale = Math.round(Math.min(1, Math.max(STUDY_SCALE_MIN, value)) * 100) / 100;
+  els.studyView.style.setProperty("--study-scale", String(studyScale));
+  els.studyScaleReset.textContent = `${Math.round(studyScale * 100)}%`;
+  els.studyScaleDown.disabled = studyScale <= STUDY_SCALE_MIN;
+  els.studyScaleUp.disabled = studyScale >= 1;
+}
+
+function changeStudyScale(step) {
+  applyStudyScale(studyScale + step);
+  saveStudyScale();
+}
+
+function saveStudyScale() {
+  try {
+    localStorage.setItem(STUDY_SCALE_KEY, String(studyScale));
+  } catch {
+    // 保存できなくても、その場の表示は変わる。
+  }
+}
+
+function bindStudyPinch(target) {
+  let pinch = null;
+  const distance = (touches) => Math.hypot(touches[0].clientX - touches[1].clientX, touches[0].clientY - touches[1].clientY);
+
+  target.addEventListener(
+    "touchstart",
+    (event) => {
+      const zoomedIn = (window.visualViewport?.scale || 1) > 1.01;
+      const usable = event.touches.length === 2 && !zoomedIn && window.matchMedia?.(TABLET_LAYOUT_QUERY)?.matches;
+      pinch = usable ? { distance: distance(event.touches), scale: studyScale, active: false } : null;
+    },
+    { passive: true }
+  );
+
+  target.addEventListener(
+    "touchmove",
+    (event) => {
+      if (!pinch || event.touches.length !== 2 || !pinch.distance) return;
+      const ratio = distance(event.touches) / pinch.distance;
+      if (!pinch.active) {
+        if (ratio === 1) return;
+        // 100%から広げる動きは、ブラウザの拡大に任せる。
+        if (ratio > 1 && pinch.scale >= 1) {
+          pinch = null;
+          return;
+        }
+        pinch.active = true;
+      }
+      if (event.cancelable) event.preventDefault();
+      // 指の間にある場所がずれないように、大きさを変えたあとスクロール位置を合わせる。
+      const middleY = (event.touches[0].clientY + event.touches[1].clientY) / 2;
+      const before = els.studyCard.getBoundingClientRect();
+      const position = (middleY - before.top) / (before.height || 1);
+      applyStudyScale(pinch.scale * ratio);
+      const after = els.studyCard.getBoundingClientRect();
+      if (position >= 0 && position <= 1) window.scrollBy(0, after.top + position * after.height - middleY);
+    },
+    { passive: false }
+  );
+
+  const finish = () => {
+    if (pinch?.active) {
+      if (studyScale >= 0.97) applyStudyScale(1);
+      saveStudyScale();
+    }
+    pinch = null;
+  };
+  target.addEventListener("touchend", finish);
+  target.addEventListener("touchcancel", finish);
 }
 
 function setRoute(route) {

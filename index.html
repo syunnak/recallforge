@@ -13,7 +13,7 @@
     <link rel="manifest" href="manifest.webmanifest" />
     <link rel="icon" href="icon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="icon.svg" />
-    <link rel="stylesheet" href="styles.css?v=45" />
+    <link rel="stylesheet" href="styles.css?v=46" />
   </head>
   <body>
     <div class="app-shell">
@@ -33,6 +33,15 @@
           <button class="nav-tab" data-route="cards">一覧</button>
           <button class="nav-tab" data-route="settings">設定</button>
         </nav>
+
+        <div class="study-scale" role="group" aria-label="学習画面の大きさ">
+          <span class="stat-label">学習画面の大きさ</span>
+          <div class="study-scale-row">
+            <button class="secondary-button" id="studyScaleDown" type="button" aria-label="小さくする">−</button>
+            <button class="ghost-button" id="studyScaleReset" type="button" aria-label="元の大きさに戻す">100%</button>
+            <button class="secondary-button" id="studyScaleUp" type="button" aria-label="大きくする">＋</button>
+          </div>
+        </div>
 
         <div class="stats-panel">
           <div>
@@ -284,6 +293,6 @@
 
     <script src="vendor/supabase.min.js"></script>
     <script src="cloud-config.js"></script>
-    <script src="main.js?v=45"></script>
+    <script src="main.js?v=46"></script>
   </body>
 </html>
