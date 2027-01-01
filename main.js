@@ -1,5 +1,8 @@
 const STORAGE_KEY = "recallforge-state-v1";
 const STUDY_SESSION_KEY = "recallforge-study-session-v1";
+// v46〜: 学習画面の縮小の度合い（0.5〜1）。端末ごとの好みなので同期しない。
+const STUDY_SCALE_KEY = "recallforge-study-scale-v1";
+const STUDY_SCALE_MIN = 0.5;
 const BACKUP_LAST_AUTO_KEY = "recallforge-backup-last-auto-v1";
 const BACKUP_INTERVAL_MS = 24 * 60 * 60 * 1000;
 // ---- クラウド同期（v39〜：同期キー方式） ----
@@ -41,7 +44,7 @@ const ASSET_DB_NAME = "recallforge-assets-v1";
 const ASSET_DB_STORE = "images";
 const CARD_IMAGE_ADD_BUTTON_TEXT = "解説に画像を追加";
 const CARD_IMAGE_PASTE_BUTTON_TEXT = "コピー画像を貼り付け";
-// v44〜: 裏面の折りたたみ（:::toggle）・意味付き強調（:key[] など）・関連カード（[[card:...]]）。
+// v47〜: 裏面の折りたたみ（:::toggle）・意味付き強調（:key[] など）・関連カード（[[card:...]]）。
 // 書き方は docs/card-notation.md を参照。
 const TOGGLE_MAX_DEPTH = 6; // これより深い折りたたみは、記法を文字のまま表示する
 const TOGGLE_OPEN_PATTERN = /^:::toggle(?:[ \t\u3000]+(.*))?$/;
@@ -100,11 +103,11 @@ let assetDbPromise = null;
 let assetStorageReady = false;
 const imageMemoryCache = new Map(); // 画像id → データURL（最近表示したものだけ）
 const imageLoadPromises = new Map(); // 読み込み中の画像（同じ画像を二重に取りに行かない）
-// v44〜: 折りたたみの開閉状態。同期や再描画では保ち、別のカードに移ると初期化する。
+// v47〜: 折りたたみの開閉状態。同期や再描画では保ち、別のカードに移ると初期化する。
 let studyToggleState = { cardId: null, open: new Set() };
 let previewToggleOpen = new Set();
 let previewToggleGeneration = 0; // 編集するカードが変わるたびに増やす（前のカードの開閉を持ち込まない）
-// v44〜: 関連カードをたどった履歴（戻るボタン用）。{ cardId, answerVisible, openToggles, scrollY }
+// v47〜: 関連カードをたどった履歴（戻るボタン用）。{ cardId, answerVisible, openToggles, scrollY }
 let studyLinkHistory = [];
 let pendingDeepLinkCardId = "";
 let pendingStudyScrollY = null;
@@ -116,7 +119,7 @@ const els = {};
 document.addEventListener("DOMContentLoaded", () => {
   bindElements();
   bindEvents();
-  ensureInitialCards();
+  initStudyScale();
   restoreStudySession();
   renderAll();
   handleCardDeepLink();
@@ -130,6 +133,10 @@ function bindElements() {
     navTabs: document.querySelectorAll(".nav-tab"),
     routeButtons: document.querySelectorAll("[data-route-button]"),
     views: document.querySelectorAll(".view"),
+    menuToggleButton: document.getElementById("menuToggleButton"),
+    menuCloseButton: document.getElementById("menuCloseButton"),
+    menuScrim: document.getElementById("menuScrim"),
+    studyView: document.getElementById("view-study"),
     dueCount: document.getElementById("dueCount"),
     totalCount: document.getElementById("totalCount"),
     nextDue: document.getElementById("nextDue"),
@@ -198,7 +205,17 @@ function bindElements() {
 
 function bindEvents() {
   els.navTabs.forEach((button) => {
-    button.addEventListener("click", () => setRoute(button.dataset.route));
+    button.addEventListener("click", () => {
+      setRoute(button.dataset.route);
+      setMenuOpen(false);
+    });
+  });
+
+  els.menuToggleButton.addEventListener("click", () => setMenuOpen(true));
+  els.menuCloseButton.addEventListener("click", () => setMenuOpen(false));
+  els.menuScrim.addEventListener("click", () => setMenuOpen(false));
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") setMenuOpen(false);
   });
 
   els.routeButtons.forEach((button) => {
@@ -210,6 +227,7 @@ function bindEvents() {
     answerVisible = false;
     studyLinkHistory = [];
     renderStudy();
+    scrollToTopOnTablet();
   });
 
   els.practiceAnyButton.addEventListener("click", () => {
@@ -219,6 +237,7 @@ function bindEvents() {
       answerVisible = false;
       studyLinkHistory = [];
       renderStudy();
+      scrollToTopOnTablet();
     }
   });
 
@@ -231,9 +250,10 @@ function bindEvents() {
     answerVisible = false;
     studyLinkHistory = [];
     renderStudy();
+    scrollToTopOnTablet();
   });
 
-  // v44〜: 学習画面の折りたたみ・関連カード。カードを描き直しても外れないよう、外側の枠で受け取る。
+  // v47〜: 学習画面の折りたたみ・関連カード。カードを描き直しても外れないよう、外側の枠で受け取る。
   // toggle イベントは親へ伝わらないので、capture で受け取る。
   els.studyCard.addEventListener("toggle", handleStudyToggleEvent, true);
   els.studyCard.addEventListener("click", handleStudyCardClick);
@@ -275,6 +295,7 @@ function bindEvents() {
     if (!card) return;
     if (!window.confirm("このカードを削除しますか？")) return;
     deleteCard(card.id);
+    scrollToTopOnTablet();
   });
 
   els.newCardButton.addEventListener("click", () => {
@@ -316,7 +337,6 @@ function bindEvents() {
     state = createDefaultState();
     currentStudyCardId = null;
     studyLinkHistory = [];
-    ensureInitialCards();
     renderAll();
   });
   els.syncKeyForm.addEventListener("submit", connectSyncKey);
@@ -515,23 +535,6 @@ function createLocalPersistableState(input) {
   };
 }
 
-function ensureInitialCards() {
-  if (state.cards.length > 0) return;
-  const now = new Date().toISOString();
-  ensureDeckExists("Sample");
-  state.cards.push(
-    makeCard({
-      type: "basic",
-      deck: "Sample",
-      front: "RecallForgeでは復習間隔をどう指定できる？",
-      back: "5分、45分、6時間、任意の日時など、細かく再表示までの期間を指定できます。",
-      tags: ["sample"],
-      dueAt: now
-    })
-  );
-  saveState();
-}
-
 function makeCard(input) {
   const now = new Date().toISOString();
   const deck = ensureDeckExists(input.deck);
@@ -553,7 +556,103 @@ function makeCard(input) {
   };
 }
 
+// v45〜: iPad mini などのタブレット幅で、問題と答えを大きく見せる配置（styles.css の同じ条件と合わせる）。
+const TABLET_LAYOUT_QUERY = "(min-width: 681px) and (max-width: 1180px) and (min-height: 500px)";
+
+function setMenuOpen(open) {
+  const wasOpen = document.body.classList.contains("is-menu-open");
+  if (wasOpen === open) return;
+  document.body.classList.toggle("is-menu-open", open);
+  els.menuToggleButton.setAttribute("aria-expanded", String(open));
+  (open ? els.menuCloseButton : els.menuToggleButton).focus({ preventScroll: true });
+}
+
+// 操作ボタンが画面の一番下にあるので、次のカードや別の画面に移ったら先頭から見せる。
+function scrollToTopOnTablet() {
+  if (window.matchMedia?.(TABLET_LAYOUT_QUERY)?.matches) window.scrollTo(0, 0);
+}
+
+// ---- v46〜: 学習画面の縮小（タブレット幅だけ） ----
+// ブラウザの拡大は100%より小さくできないので、縮小は文字とカードの幅を変えて行う。100%より上の拡大はブラウザに任せる。
+let studyScale = 1;
+
+function initStudyScale() {
+  let saved = 1;
+  try {
+    saved = Number(localStorage.getItem(STUDY_SCALE_KEY)) || 1;
+  } catch {
+    // 読めない環境では100%で始める。
+  }
+  applyStudyScale(saved);
+  bindStudyPinch(els.studyView);
+}
+
+function applyStudyScale(value) {
+  studyScale = Math.round(Math.min(1, Math.max(STUDY_SCALE_MIN, value)) * 100) / 100;
+  els.studyView.style.setProperty("--study-scale", String(studyScale));
+}
+
+function saveStudyScale() {
+  try {
+    localStorage.setItem(STUDY_SCALE_KEY, String(studyScale));
+  } catch {
+    // 保存できなくても、その場の表示は変わる。
+  }
+}
+
+function bindStudyPinch(target) {
+  let pinch = null;
+  const distance = (touches) => Math.hypot(touches[0].clientX - touches[1].clientX, touches[0].clientY - touches[1].clientY);
+
+  target.addEventListener(
+    "touchstart",
+    (event) => {
+      const zoomedIn = (window.visualViewport?.scale || 1) > 1.01;
+      const usable = event.touches.length === 2 && !zoomedIn && window.matchMedia?.(TABLET_LAYOUT_QUERY)?.matches;
+      pinch = usable ? { distance: distance(event.touches), scale: studyScale, active: false } : null;
+    },
+    { passive: true }
+  );
+
+  target.addEventListener(
+    "touchmove",
+    (event) => {
+      if (!pinch || event.touches.length !== 2 || !pinch.distance) return;
+      const ratio = distance(event.touches) / pinch.distance;
+      if (!pinch.active) {
+        if (ratio === 1) return;
+        // 100%から広げる動きは、ブラウザの拡大に任せる。
+        if (ratio > 1 && pinch.scale >= 1) {
+          pinch = null;
+          return;
+        }
+        pinch.active = true;
+      }
+      if (event.cancelable) event.preventDefault();
+      // 指の間にある場所がずれないように、大きさを変えたあとスクロール位置を合わせる。
+      const middleY = (event.touches[0].clientY + event.touches[1].clientY) / 2;
+      const before = els.studyCard.getBoundingClientRect();
+      const position = (middleY - before.top) / (before.height || 1);
+      applyStudyScale(pinch.scale * ratio);
+      const after = els.studyCard.getBoundingClientRect();
+      if (position >= 0 && position <= 1) window.scrollBy(0, after.top + position * after.height - middleY);
+    },
+    { passive: false }
+  );
+
+  const finish = () => {
+    if (pinch?.active) {
+      if (studyScale >= 0.97) applyStudyScale(1);
+      saveStudyScale();
+    }
+    pinch = null;
+  };
+  target.addEventListener("touchend", finish);
+  target.addEventListener("touchcancel", finish);
+}
+
 function setRoute(route) {
+  if (route !== currentRoute) scrollToTopOnTablet();
   currentRoute = route;
   els.navTabs.forEach((button) => button.classList.toggle("is-active", button.dataset.route === route));
   els.views.forEach((view) => view.classList.toggle("is-active", view.id === `view-${route}`));
@@ -678,7 +777,7 @@ function renderStudy() {
 
 // 学習中のカードと「答え表示中」の状態を端末に保存する。
 // iOSが数分でページを再読み込みしても、開いていた答えを復元できるようにするため。
-// v44〜: 開いている折りたたみと、関連カードをたどった履歴も保存する（v43以前の端末は読み飛ばす）。
+// v47〜: 開いている折りたたみと、関連カードをたどった履歴も保存する（v46以前の端末は読み飛ばす）。
 function saveStudySession() {
   try {
     if (currentStudyCardId) {
@@ -733,7 +832,7 @@ function normalizeToggleKeyList(value) {
     .slice(0, 200);
 }
 
-// ---- 折りたたみの操作（v44〜） ----
+// ---- 折りたたみの操作（v47〜） ----
 
 function renderToggleToolsHtml() {
   return `<div class="toggle-tools"><button class="ghost-button toggle-tool" type="button" data-toggle-all="open">すべて開く</button><button class="ghost-button toggle-tool" type="button" data-toggle-all="close">すべて閉じる</button></div>`;
@@ -819,7 +918,7 @@ function handlePreviewClick(event) {
   }
 }
 
-// ---- 関連カードへの移動と戻る（v44〜） ----
+// ---- 関連カードへの移動と戻る（v47〜） ----
 // 移動しただけでは、復習の記録も次回の日時も変えない。
 
 function renderLinkBackBarHtml() {
@@ -1330,7 +1429,7 @@ function scheduleCurrentCard(minutes, label) {
     intervalMinutes: minutes,
     reviewedAt: new Date(now).toISOString()
   });
-  // v44〜: 関連カードを開いて復習したときは、記録したあと元のカードに戻る。
+  // v47〜: 関連カードを開いて復習したときは、記録したあと元のカードに戻る。
   if (studyLinkHistory.length > 0 && restoreLinkHistoryEntry()) {
     saveState();
     renderAll();
@@ -1341,6 +1440,7 @@ function scheduleCurrentCard(minutes, label) {
   answerVisible = false;
   saveState();
   renderAll();
+  scrollToTopOnTablet();
 }
 
 function saveCardFromForm(event) {
@@ -1591,7 +1691,7 @@ function updateCardBackPreview() {
     if (els.previewToggleTools) els.previewToggleTools.hidden = true;
     return;
   }
-  // v44〜: 入力のたびに描き直しても、開いた折りたたみは開いたままにする。
+  // v47〜: 入力のたびに描き直しても、開いた折りたたみは開いたままにする。
   captureLiveToggleState(els.cardBackPreview, previewToggleOpen, (root) => root.dataset.toggleGeneration === String(previewToggleGeneration));
   const html = renderRichText(value, { openToggles: previewToggleOpen });
   els.cardBackPreview.innerHTML = html;
@@ -1631,7 +1731,7 @@ function hasBackPreviewContent(value) {
     // リンク・参照リンク定義
     /\[[^\]\n]+]\((?:https?:)/.test(text) ||
     /(^|\n)\s*\[[^\]\n]+]:\s*<?https?:/.test(text) ||
-    // v44〜: 折りたたみ・意味付き強調・関連カード
+    // v47〜: 折りたたみ・意味付き強調・関連カード
     /(^|\n)\s*:::(?:toggle|endtoggle)/.test(text) ||
     /:(?:key|warn|note)\[/.test(text) ||
     /\[\[card(?:-id)?:/.test(text)
@@ -2097,7 +2197,7 @@ function parseCsv(text) {
 }
 
 // 裏面の本文をHTMLにする。
-// v44〜: まず :::toggle 〜 :::endtoggle の入れ子（折りたたみ）を組み立て、その中身ごとに
+// v47〜: まず :::toggle 〜 :::endtoggle の入れ子（折りたたみ）を組み立て、その中身ごとに
 // これまでと同じ描画（画像・見出し・表・リストなど）をする。画像も折りたたみの中に収まる。
 // options.openToggles: 開いておく折りたたみのキー（Set）。
 function renderRichText(value, options = {}) {
@@ -2225,7 +2325,7 @@ function renderToggleNode(node, context, path) {
   return `<details class="rich-toggle" data-toggle-key="${escapeAttribute(key)}"${open}><summary class="rich-toggle-summary"><span class="rich-toggle-title">${title}</span></summary><div class="rich-toggle-body">${body}</div></details>`;
 }
 
-// 折りたたみの外側（または中身）の本文。v43までの renderRichText と同じ描画をする。
+// 折りたたみの外側（または中身）の本文。v46までの renderRichText と同じ描画をする。
 function renderRichSegment(value, references = new Map()) {
   const text = String(value || "");
   const pattern = /!\[([^\]\n]{0,80})\]\(((?:data:image\/(?:png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=]+)|(?:https?:\/\/[^\s)]+)|(?:recallforge-image:[A-Za-z0-9_-]+))\)/g;
@@ -2497,8 +2597,19 @@ function splitMarkdownTableRow(line) {
 
   const cells = [];
   let current = "";
+  // v47〜: 関連カード [[card-id:ID|表示名]] の中の | は、表の区切りにしない（\| と書いた形も同じ）。
+  const cardIdLink = /\[\[card-id:[A-Za-z0-9_-]{1,80}\\?\|[^\[\]\n]{1,200}\]\]/y;
   for (let index = 0; index < text.length; index += 1) {
     const char = text[index];
+    if (char === "[" && text.startsWith("[[card-id:", index)) {
+      cardIdLink.lastIndex = index;
+      const link = cardIdLink.exec(text);
+      if (link) {
+        current += link[0];
+        index += link[0].length - 1;
+        continue;
+      }
+    }
     if (char === "|" && text[index - 1] !== "\\") {
       cells.push(current.trim().replace(/\\\|/g, "|"));
       current = "";
@@ -2529,7 +2640,7 @@ function parseTableAlignment(value) {
 }
 
 // 1行の中の記法（コード・太字・斜体・リンク）をHTMLにする。
-// v44〜: 意味付き強調 :key[] :warn[] :note[] と、関連カード [[card:問題文]] [[card-id:ID|表示名]] を追加。
+// v47〜: 意味付き強調 :key[] :warn[] :note[] と、関連カード [[card:問題文]] [[card-id:ID|表示名]] を追加。
 // options.links=false のとき（折りたたみの見出しなど）は、リンクを作らず文字だけにする。
 function renderInlineMarkdown(value, references = new Map(), options = {}) {
   const text = String(value || "");
@@ -2616,7 +2727,7 @@ function renderSemanticMark(type, inner, references, options) {
   return `<strong class="rich-mark rich-mark--key">${content}</strong>`;
 }
 
-// ---- 関連カード（v44〜） ----
+// ---- 関連カード（v47〜） ----
 
 // 問題文を比べるための正規化：全角・半角（NFKC）、空白・改行の有無、英字の大小をそろえる。
 function normalizeCardTitle(value) {
@@ -2798,7 +2909,7 @@ function getBackPreview(value) {
   return normalized.length > 180 ? `${normalized.slice(0, 180)}...` : normalized;
 }
 
-// v44〜の記法を、一覧の要約や自動タグ用にふつうの文字へ戻す。
+// v47〜の記法を、一覧の要約や自動タグ用にふつうの文字へ戻す。
 // 折りたたみは見出しだけ、強調は中身だけを残す。関連カードは、一覧では表示名、自動タグでは取り除く
 // （リンク先の問題文の言葉で、このカードのタグが付かないように）。記法がない文章はそのまま返る。
 function stripCardNotation(value, { dropCardLinks = false } = {}) {
@@ -3136,7 +3247,7 @@ async function readImageDataUrlForTransfer(id, { allowCloud = true } = {}) {
 }
 
 // 枠だけ出した画像（data-image-id）を読み込んで表示する。
-// v44〜: 閉じた折りたたみの中の画像は、開いたときに読み込む。
+// v47〜: 閉じた折りたたみの中の画像は、開いたときに読み込む。
 function hydrateCardImages(root) {
   if (!root) return;
   root.querySelectorAll("img.answer-image[data-image-id]:not([src])").forEach((img) => {

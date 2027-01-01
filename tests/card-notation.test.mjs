@@ -1,8 +1,8 @@
-// v44（折りたたみ・意味付き強調・関連カード）の動作テスト。
-// 使い方: node tests/v44-notation.test.mjs [v43のフォルダ]
+// 裏面の記法（折りたたみ・意味付き強調・関連カード。v47で公開）の動作テスト。
+// 使い方: node tests/card-notation.test.mjs [前の版のフォルダ]
 //   ・Playwright（Chromium）が必要。PLAYWRIGHT_MODULE で読み込み先を変えられる。
-//   ・v43のフォルダ（git archive backup/v43-before-v44 を展開したもの）を渡すと、
-//     v43でv44のデータを開く互換テストと、v43→v44 の更新（PWA）テストも行う。
+//   ・前の版のフォルダ（例：git archive backup/v46-before-v47 を展開したもの）を渡すと、
+//     前の版で新しいデータを開く互換テストと、前の版→今の版 の更新（PWA）テストも行う。
 //   ・クラウド同期は Supabase のまね（このファイルの fakeRpc）を相手にする。本番には接続しない。
 import http from "node:http";
 import fs from "node:fs";
@@ -11,7 +11,9 @@ import { fileURLToPath } from "node:url";
 
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright");
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const v43Root = process.argv[2] ? path.resolve(process.argv[2]) : "";
+const previousRoot = process.argv[2] ? path.resolve(process.argv[2]) : "";
+const versionOf = (root) => (fs.readFileSync(path.join(root, "index.html"), "utf8").match(/main\.js\?v=(\d+)/) || [])[1];
+const currentVersion = versionOf(repoRoot);
 const shotDir = process.env.SCREENSHOT_DIR || "";
 
 // ---------- テスト用データ ----------
@@ -323,11 +325,19 @@ try {
         markInsideToggleTitle: renderRichText(":::toggle :warn[禁忌]の一覧\n本文\n:::endtoggle").includes('<summary class="rich-toggle-summary"><span class="rich-toggle-title"><strong class="rich-mark rich-mark--warn">'),
         crlf: count(renderRichText(":::toggle 改行CRLF\r\n本文\r\n:::endtoggle\r\n"), "details") === 1,
         indented: count(renderRichText("  :::toggle 字下げ\n  本文\n  :::endtoggle"), "details") === 1,
+        tableCardId: (() => {
+          const rows = (link) => `| 関連 | 大事さ |\n|---|---|\n| ${link} | 重要 |`;
+          return [rows(`[[card-id:${backs.idB}|蓄尿の神経]]`), rows(`[[card-id:${backs.idB}\\|蓄尿の神経]]`)].map((t) => {
+            tpl.innerHTML = renderRichText(t);
+            const cells = [...tpl.content.querySelectorAll("tbody td")];
+            return `${cells.length}:${cells[0]?.querySelector(".card-link--resolved")?.textContent || "-"}:${cells[1]?.textContent}`;
+          });
+        })(),
         preview: getBackPreview(backs.A).slice(0, 80),
         tags: generateAutoTags("排尿反射の中枢は？", backs.A),
         hasPreview: [hasBackPreviewContent(":::toggle a\nb\n:::endtoggle"), hasBackPreviewContent(":warn[x]"), hasBackPreviewContent("[[card:x]]"), hasBackPreviewContent("ふつうの文")]
       };
-    }, { A: BACK_A, N: fixtureState().cards.find((c) => c.id === ID.N).back });
+    }, { A: BACK_A, N: fixtureState().cards.find((c) => c.id === ID.N).back, idB: ID.B });
     check("1-1 折りたたみ3つ（うち入れ子1つ）を作り、最初はすべて閉じている", parsed.aDetails === 3 && parsed.aNested === 1 && parsed.aAllClosed, JSON.stringify(parsed));
     check("1-2 折りたたみの中に表・画像・出典リンク・表の中の強調が入る（画像が外へ出ない）", parsed.tableInToggle && parsed.imageInToggle && parsed.imageOutside && parsed.linkInToggle && parsed.keyInTable);
     check("1-3 :warn / :note は記号と読み上げ用の言葉つきで表示", parsed.warn === 1 && parsed.note === 1 && parsed.warnHasLabel);
@@ -340,6 +350,7 @@ try {
     check("1-10 閉じていない :key[ は文字のまま／強調の中のリンク・見出しの中の強調", parsed.markUnclosed && parsed.markNestedLink && parsed.markInHeading);
     check("1-11 折りたたみの見出しではリンクを作らず文字だけ。強調は使える", parsed.titleNoLink && parsed.markInsideToggleTitle);
     check("1-12 Windows改行（CRLF）・字下げした記法も読める", parsed.crlf && parsed.indented);
+    check("1-12b 表の中の [[card-id:ID|表示名]] は「|」で区切られず、マスがずれない（\\| と書いた形も同じ）", JSON.stringify(parsed.tableCardId) === JSON.stringify(["2:↪︎蓄尿の神経:重要", "2:↪︎蓄尿の神経:重要"]), JSON.stringify(parsed.tableCardId));
     check("1-13 一覧の要約に記法が残らない", !/:::|\[\[|:key\[|:warn\[/.test(parsed.preview), parsed.preview);
     check("1-14 自動タグに関連カードの問題文や記法の言葉が混ざらない", !parsed.tags.some((t) => /toggle|蓄尿|受容体|同名|まだない/.test(t)), parsed.tags.join(","));
     check("1-15 新しい記法だけの解説でも編集プレビューを出す", JSON.stringify(parsed.hasPreview) === "[true,true,true,false]");
@@ -523,6 +534,19 @@ try {
     await closeMessage(page);
     const saved = await cardSnapshot(page, ID.A);
     check("4-10 保存するとIDつきの記法でカードに入る", saved.back.includes(`[[card-id:${ID.B}|`) && saved.back.includes(`[[card-id:${ID.C1}|`));
+    // Codex の指摘（PR #7）：表の中のリンクをIDで固定すると、マスがずれていた
+    await page.evaluate(() => {
+      fillCardForm(getCard("77777777-7777-4777-8777-777777777777"));
+      setRoute("create");
+    });
+    await page.fill("#cardBack", "| 関連 | 大事さ |\n|---|---|\n| [[card:排尿・蓄尿に関与する神経と受容体は？]] | 重要 |\n| [[card:同名カード]] | 普通 |");
+    await page.click("#fixCardLinksButton");
+    await closeMessage(page);
+    await page.click("#cardBackPreview .card-link--ambiguous");
+    await page.waitForSelector("#cardLinkDialog[open]");
+    await page.locator("#cardLinkCandidates li").nth(1).locator("button").click();
+    const tableCells = await page.$$eval("#cardBackPreview tbody tr", (rows) => rows.map((tr) => [...tr.querySelectorAll("td")].map((td) => td.textContent).join(" / ")));
+    check("4-12 表の中のリンクを「IDで固定」しても、マスがずれずリンクのまま（一括・候補から選ぶ の両方）", JSON.stringify(tableCells) === JSON.stringify(["↪︎排尿・蓄尿に関与する神経と受容体は？ / 重要", "↪︎同名カード / 普通"]) && (await page.$$eval("#cardBackPreview tbody .card-link--resolved", (l) => l.length)) === 2, JSON.stringify(tableCells));
     check("4-11 コンソールエラーなし（編集）", errors.length === 0, errors.join(" | "));
     await context.close();
   }
@@ -647,7 +671,7 @@ try {
 
   // === 9. 見た目（iPhone・PC、ライト・ダーク）と色のコントラスト ===
   for (const scheme of ["light", "dark"]) {
-    for (const size of [{ name: "iphone", viewport: { width: 390, height: 844 }, isMobile: true }, { name: "pc", viewport: { width: 1280, height: 900 }, isMobile: false }]) {
+    for (const size of [{ name: "iphone", viewport: { width: 390, height: 844 }, isMobile: true }, { name: "ipad-mini", viewport: { width: 744, height: 1133 }, isMobile: true }, { name: "pc", viewport: { width: 1280, height: 900 }, isMobile: false }]) {
       const { context, page, errors } = await newApp(browser, baseUrl, { viewport: size.viewport, isMobile: size.isMobile, colorScheme: scheme });
       await page.click("#showAnswerButton");
       await page.click("#studyCard [data-toggle-all=open]");
@@ -692,15 +716,16 @@ try {
     const { context, page } = await newApp(browser, baseUrl);
     await showCard(page, ID.P, true);
     const markup = await page.$eval("#studyCard .answer-box", (el) => ({ head: !!el.querySelector(".answer-head"), label: el.querySelector(":scope > .answer-label")?.textContent, table: !!el.querySelector(".answer-table"), img: el.querySelector("img.answer-image")?.getAttribute("src"), ref: el.querySelector("a.reference-link")?.href, back: !!document.querySelector("#studyCard .link-back-bar") }));
-    check("10-1 新しい記法のないカードは、答え欄の構成も v43 と同じ（全開閉ボタン・戻るなし）", !markup.head && markup.label === "答え" && markup.table && markup.img === "https://example.com/figure.png" && markup.ref === "https://example.com/source" && !markup.back, JSON.stringify(markup));
+    check("10-1 新しい記法のないカードは、答え欄の構成も前の版と同じ（全開閉ボタン・戻るなし）", !markup.head && markup.label === "答え" && markup.table && markup.img === "https://example.com/figure.png" && markup.ref === "https://example.com/source" && !markup.back, JSON.stringify(markup));
     await context.close();
   }
 
-  // === 11. v43 との互換（v44のデータをv43で開く）・PWAの更新 ===
-  if (v43Root) {
-    const v43Ref = { root: v43Root };
-    const v43Server = await startServer(v43Ref);
-    const v43Url = `http://127.0.0.1:${v43Server.address().port}`;
+  // === 11. 前の版との互換（新しいデータを前の版で開く）・PWAの更新 ===
+  if (previousRoot) {
+    const previousVersion = versionOf(previousRoot);
+    const previousRef = { root: previousRoot };
+    const previousServer = await startServer(previousRef);
+    const previousUrl = `http://127.0.0.1:${previousServer.address().port}`;
     {
       const ctx = await browser.newContext({ serviceWorkers: "block", viewport: { width: 390, height: 844 } });
       await ctx.addInitScript((seed) => {
@@ -716,15 +741,15 @@ try {
       const errors = [];
       page.on("pageerror", (e) => errors.push(String(e)));
       await page.route("**/vendor/supabase.min.js", (route) => route.fulfill({ contentType: "text/javascript", body: "" }));
-      await page.goto(`${v43Url}/index.html`);
+      await page.goto(`${previousUrl}/index.html`);
       await page.waitForSelector("#studyCard .answer-box.is-visible");
       const text = await page.textContent("#studyCard .answer-text");
-      check("11-1 v44で書いたカードと学習状態をv43で開いても壊れない（記法は文字で表示）", errors.length === 0 && text.includes(":::toggle 正常生理") && text.includes("[[card:同名カード]]"), errors.join(" | "));
+      check(`11-1 新しい記法のカードと学習状態を前の版（v${previousVersion}）で開いても壊れない（記法は文字で表示）`, errors.length === 0 && text.includes(":::toggle 正常生理") && text.includes("[[card:同名カード]]"), errors.join(" | "));
       await ctx.close();
     }
     {
-      // 同じアドレスで v43 → v44 に入れ替えて、更新バナーから新しい版になるか
-      const swRef = { root: v43Root };
+      // 同じアドレスで 前の版 → 今の版 に入れ替えて、新しい版になるか
+      const swRef = { root: previousRoot };
       const swServer = await startServer(swRef);
       const swUrl = `http://127.0.0.1:${swServer.address().port}`;
       const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
@@ -745,7 +770,7 @@ try {
       }
       await page.waitForTimeout(800);
       await page.waitForLoadState("load");
-      const v43Cache = await page.evaluate(() => caches.keys());
+      const previousCache = await page.evaluate(() => caches.keys());
       swRef.root = repoRoot;
       await page.evaluate(() => navigator.serviceWorker.getRegistration().then((r) => r.update()));
       // 新しい版はインストール後すぐ有効になり、アプリが自動で読み込み直す。間に合わず更新バナーが出たときは押す。
@@ -761,11 +786,11 @@ try {
       await page.waitForTimeout(800);
       await page.waitForLoadState("load");
       const after = await page.evaluate(async () => ({ caches: await caches.keys(), script: document.querySelector('script[src^="main.js"]').getAttribute("src"), cards: state.cards.length, toggles: document.querySelectorAll("#studyCard details.rich-toggle").length }));
-      check("11-2 PWA：v43を開いた端末が更新を受け取るとv44になり、古いキャッシュを消す。データはそのまま", v43Cache.includes("recallforge-static-v43") && after.script === "main.js?v=44" && JSON.stringify(after.caches) === '["recallforge-static-v44"]' && after.cards === fixtureState().cards.length && after.toggles === 3, JSON.stringify({ v43Cache, after }));
+      check(`11-2 PWA：v${previousVersion}を開いた端末が更新を受け取るとv${currentVersion}になり、古いキャッシュを消す。データはそのまま`, previousCache.includes(`recallforge-static-v${previousVersion}`) && after.script === `main.js?v=${currentVersion}` && JSON.stringify(after.caches) === `["recallforge-static-v${currentVersion}"]` && after.cards === fixtureState().cards.length && after.toggles === 3, JSON.stringify({ previousCache, after }));
       await ctx.close();
       swServer.close();
     }
-    v43Server.close();
+    previousServer.close();
   }
 } finally {
   await browser.close();

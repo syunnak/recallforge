@@ -16,7 +16,7 @@
   --danger-soft: #f4dada;
   --shadow: 0 18px 42px rgba(36, 42, 38, 0.1);
   --radius: 8px;
-  /* v44〜: 意味付き強調の色。アプリはOSのダークモードでも明るい配色のまま表示する */
+  /* v47〜: 意味付き強調の色。アプリはOSのダークモードでも明るい配色のまま表示する */
   --mark-key-bg: #ffe27a;
   --mark-warn-bg: #fbe3df;
   --mark-warn-ink: #9b2215;
@@ -613,7 +613,7 @@ textarea {
   font-weight: 800;
 }
 
-/* ---- v44〜: 折りたたみ（:::toggle） ---- */
+/* ---- v47〜: 折りたたみ（:::toggle） ---- */
 .answer-head,
 .preview-head {
   display: flex;
@@ -727,7 +727,7 @@ textarea {
   }
 }
 
-/* ---- v44〜: 意味付き強調（:key[] :warn[] :note[]） ---- */
+/* ---- v47〜: 意味付き強調（:key[] :warn[] :note[]） ---- */
 .rich-mark {
   -webkit-box-decoration-break: clone;
   box-decoration-break: clone;
@@ -772,7 +772,7 @@ textarea {
   border: 0;
 }
 
-/* ---- v44〜: 関連カード（[[card:...]]） ---- */
+/* ---- v47〜: 関連カード（[[card:...]]） ---- */
 .card-link {
   display: inline-flex;
   align-items: baseline;
@@ -1315,7 +1315,7 @@ dialog p {
     margin-top: 0;
   }
 
-  /* v44: minmax(0, 1fr) にして、広い表があってもカードが画面からはみ出さないようにする
+  /* v47: minmax(0, 1fr) にして、広い表があってもカードが画面からはみ出さないようにする
      （1fr だと表の最小幅までカードが広がり、表の横スクロールが効かなかった） */
   .study-layout,
   .split-layout,
@@ -1390,5 +1390,283 @@ dialog p {
     bottom: calc(12px + env(safe-area-inset-bottom));
     max-width: none;
     justify-content: space-between;
+  }
+}
+
+/* ---- v45〜: iPad mini などのタブレット幅。問題と答えを画面いっぱいに見せ、
+   メニューは三本線のボタンにしまい、操作は一番下に置く。
+   条件は main.js の TABLET_LAYOUT_QUERY と合わせる（min-height は横向きの iPhone を除くため） ---- */
+.menu-toggle,
+.menu-close,
+.menu-scrim {
+  display: none;
+}
+
+@media (min-width: 681px) and (max-width: 1180px) and (min-height: 500px) {
+  .app-shell {
+    display: block;
+  }
+
+  .main {
+    --tablet-gap: 12px;
+    position: relative;
+    min-height: 100vh;
+    min-height: 100dvh;
+    padding: calc(var(--tablet-gap) + env(safe-area-inset-top)) calc(var(--tablet-gap) + env(safe-area-inset-right)) calc(var(--tablet-gap) + env(safe-area-inset-bottom)) calc(var(--tablet-gap) + env(safe-area-inset-left));
+  }
+
+  /* 三本線のボタンと、左から出てくるメニュー */
+  .menu-toggle {
+    position: absolute;
+    top: calc(20px + env(safe-area-inset-top));
+    left: calc(20px + env(safe-area-inset-left));
+    z-index: 5;
+    display: grid;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    border: 1px solid var(--line);
+    background: var(--surface-strong);
+    color: var(--ink);
+  }
+
+  .menu-toggle-lines {
+    width: 20px;
+    height: 2px;
+    border-radius: 2px;
+    background: currentColor;
+    box-shadow: 0 -6px 0 currentColor, 0 6px 0 currentColor;
+  }
+
+  .sidebar {
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 30;
+    width: 300px;
+    height: auto;
+    padding: calc(24px + env(safe-area-inset-top)) 24px calc(24px + env(safe-area-inset-bottom)) calc(24px + env(safe-area-inset-left));
+    overflow-y: auto;
+    border-right: 1px solid var(--line);
+    border-bottom: none;
+    background: var(--surface);
+    box-shadow: var(--shadow);
+    visibility: hidden;
+    transform: translateX(-105%);
+  }
+
+  /* 動きは開くときだけ付ける（閉じた状態にも付けると、画面幅が変わったときにメニューが一瞬見える） */
+  .is-menu-open .sidebar {
+    visibility: visible;
+    transform: none;
+    transition: transform 0.2s ease;
+  }
+
+  .is-menu-open .menu-scrim {
+    position: fixed;
+    inset: 0;
+    z-index: 25;
+    display: block;
+    background: rgba(23, 32, 29, 0.35);
+  }
+
+  .menu-close {
+    position: absolute;
+    top: calc(24px + env(safe-area-inset-top));
+    right: 12px;
+    display: grid;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    font-size: 1.6rem;
+    line-height: 1;
+  }
+
+  .nav-tabs,
+  .stats-panel {
+    grid-template-columns: 1fr;
+  }
+
+  .nav-tab {
+    min-height: 48px;
+    text-align: left;
+  }
+
+  .stats-panel {
+    margin-top: auto;
+  }
+
+  /* 作成・一覧・設定の画面は、見出しを三本線の右に置く */
+  .view-header {
+    align-items: flex-start;
+    min-height: 60px;
+    margin-bottom: 14px;
+    padding-left: 64px;
+  }
+
+  /* 学習画面：問題と答え → 次に出す間隔など → デッキの選択 の順 */
+  /* --study-scale は2本指の縮小で変わる（0.5〜1。main.js の applyStudyScale） */
+  #view-study.is-active {
+    display: flex;
+    flex-direction: column;
+    gap: var(--tablet-gap);
+  }
+
+  #view-study .study-layout {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--tablet-gap);
+  }
+
+  #view-study .view-header {
+    order: 1;
+    min-height: 0;
+    margin: 0;
+    padding: 0;
+  }
+
+  #view-study .view-header > div:first-child {
+    display: none;
+  }
+
+  #view-study .header-actions {
+    flex: 1;
+    flex-wrap: nowrap;
+  }
+
+  #view-study .header-actions > * {
+    flex: none;
+    min-height: 44px;
+  }
+
+  #view-study #deckFilter {
+    flex: 1;
+    width: auto;
+    min-width: 0;
+  }
+
+  .study-card {
+    justify-self: center;
+    width: calc(100% * var(--study-scale, 1));
+    min-height: calc((100vh - var(--tablet-gap) * 2 - env(safe-area-inset-top) - env(safe-area-inset-bottom)) * var(--study-scale, 1));
+    min-height: calc((100dvh - var(--tablet-gap) * 2 - env(safe-area-inset-top) - env(safe-area-inset-bottom)) * var(--study-scale, 1));
+    padding: 8px 32px 32px;
+  }
+
+  .study-card > :first-child:not(.empty-state) {
+    min-height: 44px;
+    margin-left: 32px;
+  }
+
+  .study-card > .empty-state {
+    flex: 1;
+  }
+
+  .prompt-text {
+    margin: 20px 0 24px;
+    font-size: calc(clamp(2.1rem, 4vw, 2.7rem) * var(--study-scale, 1));
+    line-height: 1.5;
+  }
+
+  #showAnswerButton {
+    flex: none;
+    min-height: 56px;
+    font-size: 1.15rem;
+  }
+
+  .answer-box {
+    margin-top: 24px;
+    border-top: none;
+    padding-top: 0;
+  }
+
+  .study-card .answer-text {
+    font-size: calc(1.4rem * var(--study-scale, 1));
+  }
+
+  .study-card .answer-text .rich-h1 {
+    font-size: 1.4em;
+  }
+
+  .study-card .answer-text .rich-h2 {
+    font-size: 1.25em;
+  }
+
+  .study-card .answer-text .rich-h3 {
+    font-size: 1.12em;
+  }
+
+  .study-card .answer-text .rich-h4,
+  .study-card .answer-text .rich-h5,
+  .study-card .answer-text .rich-h6 {
+    font-size: 1em;
+  }
+
+  .study-card .answer-table,
+  .study-card .rich-code {
+    font-size: calc(1.15rem * var(--study-scale, 1));
+  }
+
+  .study-card .answer-table {
+    min-width: calc(760px * var(--study-scale, 1));
+  }
+
+  .study-card .answer-table th,
+  .study-card .answer-table td {
+    min-width: calc(150px * var(--study-scale, 1));
+  }
+
+  .study-card .answer-image {
+    max-height: calc(85vh * var(--study-scale, 1));
+  }
+
+  /* 一番下の操作：間隔は横いっぱい、日時と分、修正と削除は2つずつ並べる */
+  .review-panel {
+    justify-self: center;
+    width: max(calc(100% * var(--study-scale, 1)), min(100%, 680px));
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 18px;
+  }
+
+  .review-panel .panel-section {
+    align-content: start;
+    margin: 0;
+    padding: 0;
+    border: none;
+  }
+
+  .review-panel .panel-section:first-child,
+  .review-panel .danger-zone {
+    grid-column: 1 / -1;
+  }
+
+  .review-panel .danger-zone {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .interval-grid {
+    grid-template-columns: repeat(auto-fit, minmax(100px, 1fr));
+  }
+
+  .interval-button {
+    min-height: 52px;
+  }
+
+  .inline-row .secondary-button,
+  .inline-row .primary-button {
+    flex: none;
+    white-space: nowrap;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .is-menu-open .sidebar {
+    transition: none;
   }
 }

@@ -1,5 +1,5 @@
-// v43 と v44 で、新しい記法を含まない文章の描画が完全に一致するかを比べる。
-// 使い方: node tests/v43-compat-regression.mjs <v43のフォルダ> [カードデータ.json]
+// 前の版と今の版で、新しい記法を含まない文章の描画が完全に一致するかを比べる。
+// 使い方: node tests/compat-regression.mjs <前の版のフォルダ> [カードデータ.json]
 //   ・カードデータ.json を渡すと、その cards の解説（back）と問題（front）も比べる（本番データの控えなど。リポジトリには置かない）。
 //   ・渡さなくても、ランダムに作った3000個のMarkdownで比べる。
 //   比べるもの：解説のHTML、問題のHTML、一覧の要約、自動タグ、プレビューを出すかの判定、画像の参照。
@@ -10,10 +10,10 @@ import { fileURLToPath } from "node:url";
 
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright");
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const v43Root = path.resolve(process.argv[2] || "");
+const previousRoot = path.resolve(process.argv[2] || "");
 const dataPath = process.argv[3] || "";
-if (!process.argv[2] || !fs.existsSync(path.join(v43Root, "main.js"))) {
-  console.error("v43のフォルダを指定してください（例: git archive backup/v43-before-v44 | tar -x -C /tmp/v43）");
+if (!process.argv[2] || !fs.existsSync(path.join(previousRoot, "main.js"))) {
+  console.error("前の版のフォルダを指定してください（例: git archive backup/v46-before-v47 | tar -x -C /tmp/previous）");
   process.exit(2);
 }
 
@@ -83,13 +83,13 @@ async function render(root) {
   return { out, errors };
 }
 
-const before = await render(v43Root);
+const before = await render(previousRoot);
 const after = await render(repoRoot);
 let diffs = 0;
 before.out.forEach((row, i) => {
   if (JSON.stringify(row) !== JSON.stringify(after.out[i])) {
     diffs += 1;
-    if (diffs <= 5) console.log(`DIFF #${i}\n  v43: ${row[0].slice(0, 200)}\n  v44: ${after.out[i][0].slice(0, 200)}`);
+    if (diffs <= 5) console.log(`DIFF #${i}\n  前の版: ${row[0].slice(0, 200)}\n  今の版: ${after.out[i][0].slice(0, 200)}`);
   }
 });
 console.log(JSON.stringify({ realCards: realCards.length, randomTexts: samples.length, diffs, errors: [...before.errors, ...after.errors] }));
